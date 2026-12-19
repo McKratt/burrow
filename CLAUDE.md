@@ -16,7 +16,7 @@ Monorepo with these components:
 - Server, written in Rust (the self-hosted sync target). Current focus.
 - Android app, written in Kotlin (a second sync client). Planned for later, not started.
 
-Android is not being built now, but it must stay possible: design the server API, the sync protocol, the authentication scheme and the data formats to be platform-neutral, so the iOS and Android clients can interoperate with the same server. Avoid iOS-only assumptions in anything shared (for example, authentication that depends on Apple-only services, or formats only Apple frameworks can read or write). The server must never need to know which platform a client runs on.
+Android is not being built now, but it must stay possible: design the server API, the sync protocol, the mTLS setup and the data formats to be platform-neutral, so the iOS and Android clients can interoperate with the same server. Avoid iOS-only assumptions in anything shared (for example, certificate enrollment that depends on Apple-only services, or formats only Apple frameworks can read or write). The server must never need to know which platform a client runs on.
 
 Sources are hosted on GitHub and built with GitHub Actions (workflows live in `.github/workflows/`). CI is the reference build: local commands should match what the workflows run.
 
@@ -29,13 +29,23 @@ Security and privacy take precedence over features, convenience and speed. These
 - Zero data collection: no analytics, telemetry, crash reporting, tracking, or third-party SDKs that phone home, in either the app or the server. User data (photos, contacts) only ever flows between the user's own iOS device and the user's own server.
 - Zero known security vulnerabilities: do not introduce any, and treat any suspected one as a blocker. Prefer minimal dependencies and review new ones before adding them.
 - Secure protocols only: all network traffic is encrypted in transit (TLS). Never add plaintext fallbacks, disabled certificate validation, or App Transport Security exceptions.
-- No unauthenticated connections, ever: every endpoint and every connection on the server requires authentication, with no anonymous or "public" routes (health checks included, unless explicitly approved). The app must authenticate the server as well as the reverse.
+- Authentication is mutual TLS (mTLS): the server requires and verifies a client certificate, and the client verifies the server certificate. Authentication is enforced during the TLS handshake, so an unauthenticated peer never reaches any application code. Do not add a second, weaker authentication path (no password, API key or token-only fallback) and do not add any listener that does not require a client certificate.
+- No unauthenticated connections, ever: every endpoint and every connection on the server requires a valid client certificate, with no anonymous or "public" routes (health checks included).
 - Do not log, print, or persist secrets or personal data (photo/contact contents, tokens, credentials), including in debug builds and in test fixtures.
 
 If a requested change would conflict with any of these rules, stop and flag it to the user instead of working around it.
 
+## Testing and code quality
+
+- All code must be covered by tests at all times. A change is not complete until its tests are written and passing; never leave code untested or defer tests to a later change.
+- Every component needs unit tests and integration tests. For the server, integration tests must exercise the real mTLS handshake, including the rejection of missing, invalid and untrusted client certificates.
+- The mobile apps (Swift now, Kotlin later) additionally need UI tests.
+- SonarQube analysis runs on every build in GitHub Actions. Coverage reports from each component must be fed to it. A failing quality gate fails the build, and fixing it is part of the change, not something to bypass or silence.
+- Test data must be synthetic. Never use real photos, contacts or credentials in fixtures, and generate test certificates and keys at test time instead of committing them.
+
 ## Conventions
 
+- All commit messages follow Conventional Commits 1.0.0: `type(scope)!: description` with a lowercase type, no trailing period, a blank line after the header, and a header of at most 72 characters. Use the default type set (feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert).
 - Everything written in this repository must be in English: code, comments, identifiers, commit messages, documentation, and this file. This applies even when the user converses in French.
 
 ## To fill in as the project takes shape
@@ -43,4 +53,6 @@ If a requested change would conflict with any of these rules, stop and flag it t
 Once a stack and structure exist, add here only what cannot be discovered by reading a single file:
 
 - Build, lint, and test commands (including how to run a single test) for each component (Swift app, Rust server, later the Kotlin app), kept in line with the GitHub Actions workflows.
+- How coverage is produced per component and sent to SonarQube, and the quality gate thresholds once defined.
 - The big-picture architecture, in particular the sync protocol between the iOS client and the server.
+- The mTLS lifecycle once decided: who acts as the certificate authority, how client certificates are enrolled, where private keys are stored on each platform, and how certificates are revoked or rotated.
