@@ -33,6 +33,7 @@ data/
 ._*
 
 # IDEs
+.openidea
 .idea/
 .vscode/
 *.iml
