@@ -3,7 +3,9 @@
 cargo-deny = "latest"
 rust = { version = "latest", components = ["llvm-tools"] }
 swift = "latest"
+swiftformat = "latest"
 swiftlint = "latest"
+xcbeautify = "latest"
 
 # Layout assumed by the tasks below: the Rust server lives in `server/` (Cargo
 # workspace) and the Swift app in `ios/`. Change the `dir` of a task group if
