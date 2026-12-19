@@ -25,7 +25,8 @@ pub fn fingerprint(leaf_der: &[u8]) -> String {
 }
 
 /// A random 128-bit certificate serial number with the top bit cleared, so the
-/// DER INTEGER stays positive and exactly 16 bytes long.
+/// DER INTEGER stays positive, and a non-zero first byte, so the DER encoding
+/// does not strip it and the serial stays exactly 16 bytes long.
 ///
 /// # Panics
 ///
@@ -33,10 +34,20 @@ pub fn fingerprint(leaf_der: &[u8]) -> String {
 /// with a weak serial is worse than stopping.
 #[must_use]
 pub fn random_serial() -> [u8; 16] {
-    let mut serial = [0u8; 16];
-    rand::fill(&mut serial).expect("system random number generator failed");
+    loop {
+        let mut serial = [0u8; 16];
+        rand::fill(&mut serial).expect("system random number generator failed");
+        if let Some(shaped) = shape_serial(serial) {
+            return shaped;
+        }
+    }
+}
+
+/// Clears the top bit and rejects a zero first byte (1 draw in 128), which DER
+/// would encode as a 15-byte INTEGER.
+fn shape_serial(mut serial: [u8; 16]) -> Option<[u8; 16]> {
     serial[0] &= 0x7f;
-    serial
+    (serial[0] != 0).then_some(serial)
 }
 
 #[cfg(test)]
@@ -64,6 +75,24 @@ mod tests {
             assert_eq!(serial.len(), 16);
             assert_eq!(serial[0] & 0x80, 0, "top bit must be clear");
         }
+    }
+
+    #[test]
+    fn serial_first_byte_is_never_zero() {
+        // A zero first byte would be stripped by DER and give a 15-byte serial
+        // (1 draw in 128 before the fix), so many draws must never produce it.
+        for _ in 0..20_000 {
+            assert_ne!(random_serial()[0], 0, "DER would shorten this serial");
+        }
+    }
+
+    #[test]
+    fn shape_serial_clears_the_top_bit_and_rejects_a_zero_first_byte() {
+        let mut high = [0xffu8; 16];
+        assert_eq!(shape_serial(high).map(|s| s[0]), Some(0x7f));
+        high[0] = 0x80; // becomes 0x00 once the top bit is cleared
+        assert_eq!(shape_serial(high), None);
+        assert_eq!(shape_serial([0u8; 16]), None);
     }
 
     #[test]
