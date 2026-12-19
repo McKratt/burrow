@@ -49,6 +49,7 @@ deny = [
     { crate = "openssl-sys", reason = "Use rustls only; no OpenSSL." },
     { crate = "native-tls", reason = "Use rustls only; no platform TLS." },
     { crate = "rustls-pemfile", reason = "Unmaintained; use rustls-pki-types PEM loading." },
+    { crate = "ring", reason = "TLS crypto is aws-lc-rs only; no second crypto backend." },
 ]
 
 [sources]

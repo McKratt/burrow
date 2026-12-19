@@ -56,6 +56,10 @@ pub enum PhotoError {
     TooLarge,
     /// The user's share is missing, unmounted, read-only or not answering in time.
     Unavailable,
+    /// The device was revoked or the user disabled while the upload was running.
+    Revoked,
+    /// The client stopped sending the body.
+    SlowClient,
     DiskFull,
     /// Every ` (n)` name up to the limit is taken.
     NameTaken,
@@ -68,6 +72,8 @@ impl IntoResponse for PhotoError {
             Self::BadRequest => StatusCode::BAD_REQUEST,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Revoked => StatusCode::FORBIDDEN,
+            Self::SlowClient => StatusCode::REQUEST_TIMEOUT,
             Self::DiskFull => StatusCode::INSUFFICIENT_STORAGE,
             Self::NameTaken => StatusCode::CONFLICT,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
@@ -121,9 +127,13 @@ pub struct Upload {
     sha256: String,
     file_name: String,
     taken_at: Option<OffsetDateTime>,
+    /// The device that sends it: checked again just before the photo is recorded.
+    device: String,
 }
 
 impl Upload {
+    /// `device` is the fingerprint of the authenticated device that sends the photo.
+    ///
     /// # Errors
     ///
     /// `BadRequest` for a bad hash or an unsafe name.
@@ -131,6 +141,7 @@ impl Upload {
         sha256: &str,
         file_name: String,
         taken_at: Option<OffsetDateTime>,
+        device: &str,
     ) -> Result<Self, PhotoError> {
         check_hash(sha256)?;
         validate_file_name(&file_name).map_err(|_| PhotoError::BadRequest)?;
@@ -138,6 +149,7 @@ impl Upload {
             sha256: sha256.to_owned(),
             file_name,
             taken_at,
+            device: device.to_owned(),
         })
     }
 
@@ -182,6 +194,8 @@ pub struct Photos {
     io_timeout: Duration,
     users: Mutex<HashMap<i64, Arc<UserSlots>>>,
     share_ops: Arc<Semaphore>,
+    /// Uploads being written, all users together (see `Limits::max_writes`).
+    writers: Arc<Semaphore>,
     hooks: Hooks,
 }
 
@@ -250,6 +264,7 @@ impl Photos {
             io_timeout: limits.io_timeout(),
             users: Mutex::new(HashMap::new()),
             share_ops: Arc::new(Semaphore::new(limits.max_share_ops)),
+            writers: Arc::new(Semaphore::new(limits.max_writes)),
             hooks: Default::default(),
         }
     }
@@ -275,16 +290,24 @@ impl Photos {
 
     /// One slot of the user and one of the server, for a blocking share operation.
     async fn op_slots(&self, user_id: i64, deadline: Instant) -> Result<OpSlots, PhotoError> {
-        let acquire = |slots: Arc<Semaphore>| async move {
-            timeout_at(deadline, slots.acquire_owned())
-                .await
-                .map_err(|_| PhotoError::Unavailable)?
-                .map_err(|_| PhotoError::Internal)
-        };
         Ok(OpSlots {
-            _user: acquire(self.slots(user_id).ops.clone()).await?,
-            _global: acquire(self.share_ops.clone()).await?,
+            _user: self
+                .acquire_until(self.slots(user_id).ops.clone(), deadline)
+                .await?,
+            _global: self.acquire_until(self.share_ops.clone(), deadline).await?,
         })
+    }
+
+    /// A permit of `slots`, or `Unavailable` when none is free by `deadline`.
+    async fn acquire_until(
+        &self,
+        slots: Arc<Semaphore>,
+        deadline: Instant,
+    ) -> Result<OwnedSemaphorePermit, PhotoError> {
+        timeout_at(deadline, slots.acquire_owned())
+            .await
+            .map_err(|_| PhotoError::Unavailable)?
+            .map_err(|_| PhotoError::Internal)
     }
 
     /// Run blocking share work off the async threads, bounded by the I/O timeout, which
@@ -413,13 +436,14 @@ impl Photos {
         {
             return Ok(PutOutcome::Existing);
         }
-        let write_slot = timeout_at(
-            before_writing,
-            self.slots(user_id).writes.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| PhotoError::Unavailable)?
-        .map_err(|_| PhotoError::Internal)?;
+        // The user's own cap first, then the server-wide one: a user over their cap waits
+        // without holding a server-wide writer slot.
+        let write_slots = (
+            self.acquire_until(self.slots(user_id).writes.clone(), before_writing)
+                .await?,
+            self.acquire_until(self.writers.clone(), before_writing)
+                .await?,
+        );
         let op_slots = self.op_slots(user_id, before_writing).await?;
         let (tx, rx) = mpsc::channel(CHUNKS_IN_FLIGHT);
         let job = WriteJob {
@@ -430,16 +454,19 @@ impl Photos {
         };
         // The slots travel into the blocking thread: a write stuck on a hung mount keeps them.
         let writer = tokio::task::spawn_blocking(move || {
-            let _slots = (write_slot, op_slots);
+            let _slots = (write_slots, op_slots);
             write_photo(&job, rx)
         });
 
         let mut received = 0u64;
         let streamed = loop {
-            let frame = match body.frame().await {
-                None => break Ok(()),
-                Some(Ok(frame)) => frame,
-                Some(Err(_)) => break Err(PhotoError::BadRequest),
+            // A client that stops sending must not hold the writer's slots for ever: HTTP/2
+            // has no idle timeout per stream, only per connection.
+            let frame = match timeout(self.io_timeout, body.frame()).await {
+                Err(_elapsed) => break Err(PhotoError::SlowClient),
+                Ok(None) => break Ok(()),
+                Ok(Some(Ok(frame))) => frame,
+                Ok(Some(Err(_))) => break Err(PhotoError::BadRequest),
             };
             let Ok(data) = frame.into_data() else {
                 continue;
@@ -494,23 +521,33 @@ impl Photos {
             tracing::warn!("cannot list shares; skipping the temporary file sweep");
             return 0;
         };
+        // Waiting for a slot does not count against a share's own time, or healthy shares
+        // would be skipped when there are more shares than slots. The wait is bounded all the
+        // same, by one I/O timeout per round of shares, so a share stuck for good (it keeps
+        // its slot) cannot hold the start-up back for ever.
+        let rounds = shares
+            .len()
+            .div_ceil(self.share_ops.available_permits().max(1));
+        let wait_until = Instant::now()
+            + self
+                .io_timeout
+                .saturating_mul(u32::try_from(rounds + 1).unwrap_or(u32::MAX));
         let mut sweeps = JoinSet::new();
         for (user_id, path) in shares {
-            let (limit, hooks, io_timeout) =
-                (self.share_ops.clone(), self.hooks.clone(), self.io_timeout);
+            // Like every share access: under the user's cap and the server-wide cap, and the
+            // thread keeps its slots until it ends.
+            let Ok(slots) = self.op_slots(user_id, wait_until).await else {
+                tracing::warn!("a share could not be swept; skipping it");
+                continue;
+            };
+            let (hooks, io_timeout) = (self.hooks.clone(), self.io_timeout);
             sweeps.spawn(async move {
-                // Like every share access: under the server-wide cap, the slot kept by the thread.
-                let sweep = async {
-                    let slot = limit.acquire_owned().await.ok()?;
-                    tokio::task::spawn_blocking(move || {
-                        let _slot = slot;
-                        let root = open_verified(Path::new(&path), user_id, &hooks).ok()?;
-                        share_fs::sweep_temp(&root).ok()
-                    })
-                    .await
-                    .ok()?
-                };
-                if let Ok(Some(removed)) = timeout(io_timeout, sweep).await {
+                let sweep = tokio::task::spawn_blocking(move || {
+                    let _slots = slots;
+                    let root = open_verified(Path::new(&path), user_id, &hooks).ok()?;
+                    share_fs::sweep_temp(&root).ok()
+                });
+                if let Ok(Ok(Some(removed))) = timeout(io_timeout, sweep).await {
                     removed
                 } else {
                     tracing::warn!("a share could not be swept; skipping it");
@@ -559,6 +596,16 @@ struct WriteJob {
     user_id: i64,
     upload: Upload,
     hooks: Hooks,
+}
+
+/// Whether `device` still belongs to `user_id` and is allowed right now.
+fn still_allowed(registry: &Registry, user_id: i64, device: &str) -> Result<(), PhotoError> {
+    match registry.lookup_device(device, unix_now()) {
+        Ok(Some(caller)) if caller.user_id() == user_id => Ok(()),
+        Ok(_) => Err(PhotoError::Revoked),
+        // No answer: do not record anything on a guess.
+        Err(_) => Err(PhotoError::Unavailable),
+    }
 }
 
 /// The blocking half of an upload: stream into a temporary file, check the hash, place the
@@ -623,18 +670,22 @@ fn write_photo(
     let forced = job.hooks.run(&job.hooks.before_insert);
     #[cfg(not(test))]
     let forced = Ok(());
-    let inserted = forced.and_then(|()| {
-        registry
-            .insert_photo(
-                user_id,
-                &upload.sha256,
-                &rel_path,
-                i64::try_from(size).map_err(|_| PhotoError::Internal)?,
-                upload.taken_at.map(OffsetDateTime::unix_timestamp),
-                unix_now(),
-            )
-            .map_err(|_| PhotoError::Internal)
-    });
+    // The device may have been revoked, or the user disabled, while the body was coming in.
+    // The request layer only checked at the start, so check again before anything is recorded.
+    let inserted = forced
+        .and_then(|()| still_allowed(registry, user_id, &upload.device))
+        .and_then(|()| {
+            registry
+                .insert_photo(
+                    user_id,
+                    &upload.sha256,
+                    &rel_path,
+                    i64::try_from(size).map_err(|_| PhotoError::Internal)?,
+                    upload.taken_at.map(OffsetDateTime::unix_timestamp),
+                    unix_now(),
+                )
+                .map_err(|_| PhotoError::Internal)
+        });
     match inserted {
         Ok(true) => Ok(PutOutcome::Created),
         // An identical upload won the race: keep its file, drop ours.
@@ -767,6 +818,11 @@ pub(crate) mod tests {
         };
         let (alice, alice_share) = share("alice");
         let (bob, bob_share) = share("bob");
+        for (fingerprint, user) in [(ALICE_DEVICE, alice), (BOB_DEVICE, bob)] {
+            registry
+                .insert_device(fingerprint, user, "phone", 0, unix_now() + 1000)
+                .unwrap();
+        }
         // Generous, so a slow CI machine never turns a normal upload into a timeout; the
         // tests about timeouts shorten it themselves.
         let mut limits = Limits {
@@ -794,13 +850,17 @@ pub(crate) mod tests {
         hex(digest::digest(&digest::SHA256, bytes).as_ref())
     }
 
-    fn upload_of(bytes: &[u8], name: &str) -> Upload {
+    /// The devices the harness registers: alice's and bob's phones.
+    const ALICE_DEVICE: &str = "aa11";
+    const BOB_DEVICE: &str = "bb22";
+
+    fn upload_of(bytes: &[u8], name: &str, device: &str) -> Upload {
         let taken = OffsetDateTime::parse(
             "2024-05-17T10:00:00+02:00",
             &time::format_description::well_known::Rfc3339,
         )
         .unwrap();
-        Upload::new(&hash_of(bytes), name.to_owned(), Some(taken)).unwrap()
+        Upload::new(&hash_of(bytes), name.to_owned(), Some(taken), device).unwrap()
     }
 
     async fn put(
@@ -809,10 +869,15 @@ pub(crate) mod tests {
         bytes: &[u8],
         name: &str,
     ) -> Result<PutOutcome, PhotoError> {
+        let device = if user == h.bob {
+            BOB_DEVICE
+        } else {
+            ALICE_DEVICE
+        };
         h.photos
             .put(
                 user,
-                upload_of(bytes, name),
+                upload_of(bytes, name, device),
                 None,
                 Body::from(bytes.to_vec()),
             )
@@ -887,12 +952,12 @@ pub(crate) mod tests {
         )
         .unwrap();
         let bytes = b"late";
-        let up = Upload::new(&hash_of(bytes), "a.jpg".into(), Some(at)).unwrap();
+        let up = Upload::new(&hash_of(bytes), "a.jpg".into(), Some(at), ALICE_DEVICE).unwrap();
         h.photos
             .put(h.alice, up, None, Body::from(bytes.to_vec()))
             .await
             .unwrap();
-        let none = Upload::new(&hash_of(b"nodate"), "b.jpg".into(), None).unwrap();
+        let none = Upload::new(&hash_of(b"nodate"), "b.jpg".into(), None, ALICE_DEVICE).unwrap();
         h.photos
             .put(h.alice, none, None, Body::from(b"nodate".to_vec()))
             .await
@@ -1223,7 +1288,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_hash_mismatch_is_refused_and_cleaned_up() {
         let h = harness();
-        let up = Upload::new(&hash_of(b"expected"), "x.jpg".into(), None).unwrap();
+        let up = Upload::new(&hash_of(b"expected"), "x.jpg".into(), None, ALICE_DEVICE).unwrap();
         let result = h
             .photos
             .put(h.alice, up, None, Body::from(b"different".to_vec()))
@@ -1237,7 +1302,7 @@ pub(crate) mod tests {
     async fn an_oversize_stream_is_refused_whatever_it_declares_and_cleaned_up() {
         let h = harness_with(|l| l.max_photo_bytes = 10);
         let big = vec![7u8; 11];
-        let up = Upload::new(&hash_of(&big), "x.jpg".into(), None).unwrap();
+        let up = Upload::new(&hash_of(&big), "x.jpg".into(), None, ALICE_DEVICE).unwrap();
         // Lying about the length: the streamed bytes are what counts.
         let result = h
             .photos
@@ -1245,14 +1310,14 @@ pub(crate) mod tests {
             .await;
         assert_eq!(result, Err(PhotoError::TooLarge));
         assert!(tree(&h.alice_share).is_empty());
-        let up = Upload::new(&hash_of(&big), "x.jpg".into(), None).unwrap();
+        let up = Upload::new(&hash_of(&big), "x.jpg".into(), None, ALICE_DEVICE).unwrap();
         assert_eq!(
             h.photos.put(h.alice, up, Some(11), Body::empty()).await,
             Err(PhotoError::TooLarge)
         );
         // Exactly at the cap is fine.
         let exact = vec![7u8; 10];
-        let up = Upload::new(&hash_of(&exact), "x.jpg".into(), None).unwrap();
+        let up = Upload::new(&hash_of(&exact), "x.jpg".into(), None, ALICE_DEVICE).unwrap();
         assert_eq!(
             h.photos.put(h.alice, up, Some(10), Body::from(exact)).await,
             Ok(PutOutcome::Created)
@@ -1263,7 +1328,7 @@ pub(crate) mod tests {
     async fn a_body_that_fails_midway_leaves_nothing() {
         let h = harness();
         let stream = Body::new(BrokenBody(false));
-        let up = Upload::new(&hash_of(b"abc"), "x.jpg".into(), None).unwrap();
+        let up = Upload::new(&hash_of(b"abc"), "x.jpg".into(), None, ALICE_DEVICE).unwrap();
         let result = h.photos.put(h.alice, up, None, stream).await;
         assert_eq!(result, Err(PhotoError::BadRequest));
         assert!(tree(&h.alice_share).is_empty());
@@ -1315,7 +1380,7 @@ pub(crate) mod tests {
                 Errno::NOSPC.raw_os_error(),
             )))
         });
-        let up = Upload::new(&hash_of(b"whatever"), "x.jpg".into(), None).unwrap();
+        let up = Upload::new(&hash_of(b"whatever"), "x.jpg".into(), None, ALICE_DEVICE).unwrap();
         let result = h
             .photos
             .put(h.alice, up, None, Body::new(ManyChunks(200)))
@@ -1336,7 +1401,7 @@ pub(crate) mod tests {
             }
             Ok(())
         });
-        let up = Upload::new(&hash_of(b"whatever"), "x.jpg".into(), None).unwrap();
+        let up = Upload::new(&hash_of(b"whatever"), "x.jpg".into(), None, ALICE_DEVICE).unwrap();
         // The answer comes while the write is still stuck: the upload does not wait for it.
         let result = h
             .photos
@@ -1430,21 +1495,245 @@ pub(crate) mod tests {
         assert_eq!(tree(&h.alice_share), ["2024/05/a.jpg", "2024/05/c.jpg"]);
     }
 
+    // ---- slow clients, writer caps and revocation during an upload ----
+
+    /// A body the test feeds chunk by chunk through a channel: it ends when every sender is
+    /// dropped and stalls (no data, no end) while a sender is alive and silent.
+    struct Trickle(mpsc::Receiver<Bytes>);
+
+    impl axum::body::HttpBody for Trickle {
+        type Data = Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, io::Error>>> {
+            self.0
+                .poll_recv(cx)
+                .map(|chunk| chunk.map(|bytes| Ok(hyper::body::Frame::data(bytes))))
+        }
+    }
+
+    type UploadTask = tokio::task::JoinHandle<Result<PutOutcome, PhotoError>>;
+
+    /// Start an upload of `bytes` whose body the test feeds through the returned sender.
+    fn start_trickling_upload(
+        h: &Harness,
+        user: i64,
+        bytes: &[u8],
+        name: &str,
+    ) -> (mpsc::Sender<Bytes>, UploadTask) {
+        let (tx, rx) = mpsc::channel(4);
+        let device = if user == h.bob {
+            BOB_DEVICE
+        } else {
+            ALICE_DEVICE
+        };
+        let (photos, upload) = (h.photos.clone(), upload_of(bytes, name, device));
+        let task =
+            tokio::spawn(
+                async move { photos.put(user, upload, None, Body::new(Trickle(rx))).await },
+            );
+        (tx, task)
+    }
+
+    /// Send `bytes` one byte at a time, `gap` apart, then end the body.
+    fn feed_slowly(
+        tx: mpsc::Sender<Bytes>,
+        bytes: Vec<u8>,
+        gap: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            for byte in bytes {
+                tx.send(Bytes::from(vec![byte])).await.unwrap();
+                tokio::time::sleep(gap).await;
+            }
+        })
+    }
+
+    /// Count the chunks that reach a writer thread.
+    fn count_written_chunks(h: &Harness) -> Arc<AtomicUsize> {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let hook_counter = counter.clone();
+        Hooks::set(&h.photos.hooks.before_write, move || {
+            hook_counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        counter
+    }
+
+    #[tokio::test]
+    async fn a_writer_waiting_for_its_client_holds_a_global_share_slot() {
+        let h = harness_with(|l| {
+            l.io_timeout_secs = 1;
+            l.max_share_ops = 1;
+        });
+        let (app, written) = (app_of(&h), count_written_chunks(&h));
+        let bytes = b"0123456789".to_vec();
+        let (tx, upload) = start_trickling_upload(&h, h.alice, &bytes, "a.jpg");
+        // A byte every 200 ms: slower than a disk, faster than the I/O timeout.
+        let feeder = feed_slowly(tx, bytes, Duration::from_millis(200));
+        eventually("the writer got its first chunk", || {
+            written.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+
+        // The writer thread sits waiting for the next chunk and keeps the only global slot, so
+        // a read of another user is refused: this is what the separate writer cap protects.
+        let uri = format!("/v1/photos/{}", hash_of(b"x"));
+        assert_eq!(call(&app, "bb22", "HEAD", &uri).await, 503);
+
+        feeder.await.unwrap();
+        assert_eq!(upload.await.unwrap(), Ok(PutOutcome::Created));
+        assert_eq!(call(&app, "bb22", "HEAD", &uri).await, 404);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stops_sending_is_answered_408_and_gives_back_its_slots() {
+        let h = harness_with(|l| {
+            l.io_timeout_secs = 1;
+            l.max_writes_per_user = 1;
+            l.max_writes = 1;
+            l.max_share_ops = 2;
+            l.max_share_ops_per_user = 2;
+        });
+        // The sender stays alive and silent: the stream is stalled, not finished.
+        let (stalled, upload) = start_trickling_upload(&h, h.alice, b"never sent", "a.jpg");
+        let started = Instant::now();
+        assert_eq!(upload.await.unwrap(), Err(PhotoError::SlowClient));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            tree(&h.alice_share).is_empty(),
+            "{:?}",
+            tree(&h.alice_share)
+        );
+        // Every slot came back: the next upload goes through at once.
+        assert_eq!(
+            put(&h, h.alice, b"next", "n.jpg").await,
+            Ok(PutOutcome::Created)
+        );
+        drop(stalled);
+    }
+
+    #[tokio::test]
+    async fn the_global_write_cap_refuses_the_extra_uploader_while_reads_still_work() {
+        let h = harness_with(|l| {
+            l.io_timeout_secs = 1;
+            l.max_writes = 1;
+        });
+        let (app, written) = (app_of(&h), count_written_chunks(&h));
+        let bytes = b"0123456789".to_vec();
+        let (tx, alice_upload) = start_trickling_upload(&h, h.alice, &bytes, "a.jpg");
+        let feeder = feed_slowly(tx, bytes, Duration::from_millis(250));
+        eventually("alice's writer is running", || {
+            written.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+
+        // Bob has slots of his own, but the server-wide writer cap is taken.
+        let started = Instant::now();
+        assert_eq!(
+            put(&h, h.bob, b"bobs photo", "b.jpg").await,
+            Err(PhotoError::Unavailable)
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Reads are not affected by the writer cap.
+        let uri = format!("/v1/photos/{}", hash_of(b"x"));
+        assert_eq!(call(&app, "bb22", "HEAD", &uri).await, 404);
+        assert_eq!(call(&app, "aa11", "GET", "/v1/whoami").await, 200);
+
+        feeder.await.unwrap();
+        assert_eq!(alice_upload.await.unwrap(), Ok(PutOutcome::Created));
+        assert_eq!(
+            put(&h, h.bob, b"bobs photo", "b.jpg").await,
+            Ok(PutOutcome::Created)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_device_revoked_or_a_user_disabled_during_an_upload_stores_nothing() {
+        for case in ["device revoked", "user disabled"] {
+            let h = harness();
+            let written = count_written_chunks(&h);
+            let (tx, upload) = start_trickling_upload(&h, h.alice, b"abcd", "a.jpg");
+            tx.send(Bytes::from_static(b"ab")).await.unwrap();
+            eventually("the writer got the first chunk", || {
+                written.load(Ordering::SeqCst) >= 1
+            })
+            .await;
+            // The access is withdrawn after the upload began and before its last byte.
+            if case == "device revoked" {
+                h.registry.revoke_device(ALICE_DEVICE, 1).unwrap();
+            } else {
+                h.registry.disable_user(h.alice, 1).unwrap();
+            }
+            tx.send(Bytes::from_static(b"cd")).await.unwrap();
+            drop(tx);
+            assert_eq!(upload.await.unwrap(), Err(PhotoError::Revoked), "{case}");
+            assert!(
+                tree(&h.alice_share).is_empty(),
+                "{case}: {:?}",
+                tree(&h.alice_share)
+            );
+            assert_eq!(row_count(&h, h.alice), 0, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_cannot_answer_at_the_end_of_an_upload_stores_nothing() {
+        let h = harness();
+        // The check just before the insert cannot ask a registry that is gone.
+        let registry_file = h._dir.path().join("registry.sqlite");
+        Hooks::set(&h.photos.hooks.before_insert, move || {
+            std::fs::rename(&registry_file, registry_file.with_extension("gone")).unwrap();
+            Ok(())
+        });
+        let result = put(&h, h.alice, b"data", "x.jpg").await;
+        assert_eq!(result, Err(PhotoError::Unavailable));
+        assert!(
+            tree(&h.alice_share).is_empty(),
+            "{:?}",
+            tree(&h.alice_share)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upload_for_a_device_of_another_user_is_refused_as_revoked() {
+        let h = harness();
+        let upload = Upload::new(&hash_of(b"data"), "x.jpg".into(), None, BOB_DEVICE).unwrap();
+        let result = h
+            .photos
+            .put(h.alice, upload, None, Body::from(b"data".to_vec()))
+            .await;
+        assert_eq!(result, Err(PhotoError::Revoked));
+        assert!(tree(&h.alice_share).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_startup_sweep_waits_for_a_slot_without_spending_the_shares_own_timeout() {
+        // Two shares, one slot, and each share takes 700 ms to open: the second one only gets
+        // the slot after 700 ms, which must not eat into its own 1 s.
+        let h = harness_with(|l| {
+            l.io_timeout_secs = 1;
+            l.max_share_ops = 1;
+        });
+        for share in [&h.alice_share, &h.bob_share] {
+            let tmp = share.join(".burrow-tmp");
+            std::fs::create_dir(&tmp).unwrap();
+            std::fs::write(tmp.join("left-over"), b"x").unwrap();
+        }
+        Hooks::set_for_user(&h.photos.hooks.after_open, |_| {
+            std::thread::sleep(Duration::from_millis(700));
+        });
+        assert_eq!(h.photos.sweep_all().await, 2);
+        assert!(tree(&h.alice_share).is_empty() && tree(&h.bob_share).is_empty());
+    }
+
     // ---- bounds on blocking share access ----
 
     /// The whole application over `h`: alice's device is `aa11`, bob's is `bb22`.
     fn app_of(h: &Harness) -> Router {
-        for (fingerprint, user) in [("aa11", h.alice), ("bb22", h.bob)] {
-            h.registry
-                .insert_device(
-                    fingerprint,
-                    user,
-                    "phone",
-                    0,
-                    crate::registry::unix_now() + 1000,
-                )
-                .unwrap();
-        }
         crate::app::router(h.registry.clone(), h.photos.clone())
     }
 
@@ -1522,7 +1811,9 @@ pub(crate) mod tests {
             "a third read got through"
         );
 
-        // Another user is served, and so is the registry layer of the hung user.
+        // Another user is served, and so is the registry layer of the hung user. The fast
+        // `whoami` bounds a hung read path only because the global cap (default 64) is far
+        // below the blocking pool size, which `Config` enforces.
         let started = Instant::now();
         assert_eq!(call(&app, "bb22", "HEAD", &uri).await, 200);
         assert_eq!(call(&app, "aa11", "GET", "/v1/whoami").await, 200);
@@ -1561,7 +1852,10 @@ pub(crate) mod tests {
         // Every blocking share thread is accounted for, so bob is refused too: a hung mount
         // cannot take more than the global cap of threads, whoever owns it.
         assert_eq!(call(&app, "bb22", "HEAD", &uri).await, 503);
-        // The registry check needs no share slot and answers at once.
+        // The registry check needs no share slot and answers at once. This only bounds a hung
+        // read path because the global cap (2 here) is below the blocking pool: the check
+        // always finds a free thread. `Config` guarantees that in production
+        // (`max_share_ops` <= half of `MAX_BLOCKING_THREADS`).
         let started = Instant::now();
         assert_eq!(call(&app, "bb22", "GET", "/v1/whoami").await, 200);
         assert_eq!(call(&app, "aa11", "GET", "/v1/whoami").await, 200);
@@ -1746,6 +2040,8 @@ pub(crate) mod tests {
             (PhotoError::DiskFull, 507),
             (PhotoError::NameTaken, 409),
             (PhotoError::Internal, 500),
+            (PhotoError::Revoked, 403),
+            (PhotoError::SlowClient, 408),
         ] {
             assert_eq!(error.into_response().status().as_u16(), status);
             assert!(error.to_string().contains("photo request failed"));

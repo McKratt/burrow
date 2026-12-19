@@ -75,6 +75,31 @@ pub fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, BoxError>
         .map_err(|err| format!("cannot read private key {shown}: {err}").into())
 }
 
+/// Whether the registry allows the device behind this certificate right now. Fail closed: a
+/// denial, a registry that cannot answer and a saturated lookup cap all reject the handshake.
+fn registry_allows(
+    registry: &Registry,
+    end_entity: &CertificateDer<'_>,
+    now: UnixTime,
+) -> Result<(), Error> {
+    let denied = || Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure);
+    let now = i64::try_from(now.as_secs()).map_err(|_| denied())?;
+    match registry.lookup_device_limited_blocking(&burrow_pki::fingerprint(end_entity), now) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => {
+            tracing::debug!("client certificate rejected: device not allowed by the registry");
+            Err(denied())
+        }
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                "registry lookup gave no answer during handshake; rejecting the client"
+            );
+            Err(denied())
+        }
+    }
+}
+
 /// Wraps the standard `WebPki` client verifier and, once the certificate chain
 /// is valid, additionally requires the device to be allowed by the registry.
 ///
@@ -128,22 +153,8 @@ impl ClientCertVerifier for RegistryVerifier {
         let verified = self
             .inner
             .verify_client_cert(end_entity, intermediates, now)?;
-        let denied = || Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure);
-        let now = i64::try_from(now.as_secs()).map_err(|_| denied())?;
-        match self
-            .registry
-            .lookup_device(&burrow_pki::fingerprint(end_entity), now)
-        {
-            Ok(Some(_)) => Ok(verified),
-            Ok(None) => {
-                tracing::debug!("client certificate rejected: device not allowed by the registry");
-                Err(denied())
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "registry lookup failed during handshake; rejecting the client");
-                Err(denied())
-            }
-        }
+        registry_allows(&self.registry, end_entity, now)?;
+        Ok(verified)
     }
 
     fn verify_tls12_signature(
@@ -189,4 +200,45 @@ pub fn server_config(config: &Config, registry: Registry) -> Result<Arc<ServerCo
     tls.session_storage = Arc::new(NoServerSessionStorage {});
     tls.send_tls13_tickets = 0;
     Ok(Arc::new(tls))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry_with_device(cert: &CertificateDer<'_>) -> (tempfile::TempDir, Registry) {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().join("registry.sqlite"));
+        registry.migrate().unwrap();
+        let user = registry.insert_user("alice", "/srv/alice").unwrap();
+        registry
+            .insert_device(
+                &burrow_pki::fingerprint(cert),
+                user,
+                "phone",
+                0,
+                crate::registry::unix_now() + 1000,
+            )
+            .unwrap();
+        (dir, registry)
+    }
+
+    #[test]
+    fn a_handshake_is_rejected_while_the_lookup_cap_is_saturated_and_accepted_after() {
+        // Stands for a client certificate: only its fingerprint matters to the registry check.
+        let cert = CertificateDer::from(vec![1u8, 2, 3]);
+        let (_dir, registry) = registry_with_device(&cert);
+        let registry = registry.with_max_lookups(1);
+        let held = registry.lookups.clone().try_acquire_owned().unwrap();
+        assert!(registry_allows(&registry, &cert, UnixTime::now()).is_err());
+        drop(held);
+        assert!(registry_allows(&registry, &cert, UnixTime::now()).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_device_is_rejected() {
+        let (_dir, registry) = registry_with_device(&CertificateDer::from(vec![1u8, 2, 3]));
+        let stranger = CertificateDer::from(vec![9u8, 9, 9]);
+        assert!(registry_allows(&registry, &stranger, UnixTime::now()).is_err());
+    }
 }

@@ -463,6 +463,44 @@ async fn http2_is_negotiated_and_served() {
     assert_eq!(json_field(&body, "user"), "alice");
 }
 
+/// The `SETTINGS_MAX_CONCURRENT_STREAMS` value the server announces to an HTTP/2 client.
+fn announced_max_concurrent_streams(
+    addr: std::net::SocketAddr,
+    mut config: rustls::ClientConfig,
+) -> u32 {
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let mut client = Client::open(addr, config);
+    // The connection preface, then an empty SETTINGS frame of our own.
+    client
+        .send_raw(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+        .unwrap();
+    loop {
+        let mut head = [0u8; 9];
+        client.read_exact(&mut head).unwrap();
+        let length = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+        let mut payload = vec![0u8; length];
+        client.read_exact(&mut payload).unwrap();
+        let (kind, flags) = (head[3], head[4]);
+        if kind != 4 || flags & 1 != 0 {
+            continue; // not the server's own SETTINGS (a SETTINGS ack, window updates, ...)
+        }
+        for setting in payload.as_chunks::<6>().0.iter() {
+            if u16::from_be_bytes([setting[0], setting[1]]) == 3 {
+                return u32::from_be_bytes([setting[2], setting[3], setting[4], setting[5]]);
+            }
+        }
+        panic!("the server announced no stream limit");
+    }
+}
+
+#[tokio::test]
+async fn http2_connections_are_limited_to_sixteen_concurrent_streams() {
+    let (fixture, server) = fixture().await;
+    let (addr, config) = (server.addr, fixture.client_config(Some(&fixture.alice)));
+    let limit = blocking(move || announced_max_concurrent_streams(addr, config)).await;
+    assert_eq!(limit, 16);
+}
+
 #[tokio::test]
 async fn server_stops_accepting_after_the_shutdown_signal() {
     let (fixture, mut server) = fixture().await;

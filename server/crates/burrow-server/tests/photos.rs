@@ -841,6 +841,39 @@ async fn the_have_body_is_limited_to_what_the_cap_allows() {
 }
 
 #[tokio::test]
+async fn a_refused_have_request_comes_back_with_an_empty_body() {
+    let env = Env::with_limits(|l| l.max_hashes_per_have = 2).await;
+    let json = || vec![("Content-Type".to_owned(), "application/json".to_owned())];
+    let huge = serde_json::to_vec(&vec![photo("x").hash; 200]).unwrap();
+    for (case, headers, body, status) in [
+        ("not a list", json(), b"{\"a\":1}".to_vec(), 400),
+        ("broken JSON", json(), b"[\"abc".to_vec(), 400),
+        ("wrong element type", json(), b"[1, 2]".to_vec(), 400),
+        (
+            "wrong content type",
+            vec![("Content-Type".into(), "text/plain".into())],
+            b"[]".to_vec(),
+            400,
+        ),
+        ("no content type", Vec::new(), b"[]".to_vec(), 400),
+        ("too big", json(), huge, 413),
+    ] {
+        let response = env
+            .request(
+                &env.fx.alice,
+                "POST",
+                "/v1/photos/have".into(),
+                headers,
+                body,
+            )
+            .await;
+        assert_eq!(response.status, status, "{case}");
+        // Nothing of the parser's message (field names, offsets, types) reaches the client.
+        assert!(response.body.is_empty(), "{case}: {:?}", response.body);
+    }
+}
+
+#[tokio::test]
 async fn leftover_temporary_files_are_swept_when_the_server_starts() {
     let fx = Fixture::new(FixtureOptions::default());
     for user in ["alice", "bob"] {

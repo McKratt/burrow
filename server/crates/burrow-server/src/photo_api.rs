@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     routing::{post, put},
 };
@@ -43,7 +43,7 @@ async fn put_photo(
 ) -> Result<StatusCode, PhotoError> {
     let file_name = decode_file_name(&headers)?;
     let taken_at = parse_taken_at(&headers)?;
-    let upload = Upload::new(&sha256, file_name, taken_at)?;
+    let upload = Upload::new(&sha256, file_name, taken_at, user.device_fingerprint())?;
     let declared_len = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
@@ -73,8 +73,13 @@ async fn head_photo(
 async fn have(
     State(photos): State<Arc<Photos>>,
     user: AuthenticatedUser,
-    Json(hashes): Json<Vec<String>>,
+    payload: Result<Json<Vec<String>>, JsonRejection>,
 ) -> Result<Json<Vec<String>>, PhotoError> {
+    // The parser's own message would go to the client as the body; only a bare status does.
+    let Json(hashes) = payload.map_err(|rejection| match rejection.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => PhotoError::TooLarge,
+        _ => PhotoError::BadRequest,
+    })?;
     hashes.iter().try_for_each(|hash| check_hash(hash))?;
     Ok(Json(photos.missing(user.user_id(), hashes).await?))
 }

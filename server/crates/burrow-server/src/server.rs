@@ -1,7 +1,7 @@
 //! The accept loop: TLS 1.3 with a mandatory registered client certificate in front
 //! of the HTTP application, with limits that apply before authentication.
 
-use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{Extension, Router};
 use hyper_util::{
@@ -9,6 +9,7 @@ use hyper_util::{
     server::conn::auto::Builder,
     service::TowerToHyperService,
 };
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
@@ -18,7 +19,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::{
     BoxError,
     app::{CloseConnection, DeviceFingerprint, router},
-    config::Config,
+    config::{Config, MAX_BLOCKING_THREADS},
     device_slots::DeviceSlots,
     idle::IdleTimeout,
     photos::Photos,
@@ -26,14 +27,62 @@ use crate::{
     tls::server_config,
 };
 
-/// Most requests one HTTP/2 connection may have in flight.
-const H2_MAX_CONCURRENT_STREAMS: u32 = 100;
+/// Most requests one HTTP/2 connection may have in flight. Small on purpose: with the
+/// per-device connection cap it bounds what one device can have running at once.
+const H2_MAX_CONCURRENT_STREAMS: u32 = 16;
+/// Soft open-files limit to ask for when the hard limit is "unlimited": plenty for the
+/// connection cap, and a value every system accepts (macOS refuses "unlimited" as a soft limit).
+const OPEN_FILES_WHEN_UNLIMITED: u64 = 10_240;
 /// Largest HTTP/2 header list (bytes) a client may send.
 const H2_MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
 // No HTTP/2 liveness pings on purpose: a peer that answers pings would count as traffic
 // and keep a silent connection alive for ever. The idle timeout also catches vanished peers.
 /// How long open connections get to finish after the shutdown signal.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// The runtime the server runs on. Its blocking pool has exactly [`MAX_BLOCKING_THREADS`]
+/// threads, the number the configuration limits are sized against (the default is 512 too,
+/// but only by accident of the library).
+///
+/// # Errors
+///
+/// Fails when the operating system cannot start the runtime's threads.
+pub fn runtime() -> io::Result<tokio::runtime::Runtime> {
+    build_runtime(MAX_BLOCKING_THREADS)
+}
+
+fn build_runtime(max_blocking_threads: usize) -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(max_blocking_threads)
+        .build()
+}
+
+/// Raise the soft limit on open files to the hard limit. Every connection, registry lookup
+/// and share access uses a descriptor, and the usual soft limit (256 on macOS, 1024 on many
+/// Linux hosts) is below what a busy server needs. Returns the soft limit now in force
+/// (`None` is unlimited). When the hard limit is unlimited too, asks for 10240 unless the soft
+/// limit is already at least that.
+///
+/// # Errors
+///
+/// Fails when the system refuses to raise the limit.
+pub fn raise_open_files_limit() -> io::Result<Option<u64>> {
+    let limits = getrlimit(Resource::Nofile);
+    let target = limits.maximum.unwrap_or(OPEN_FILES_WHEN_UNLIMITED);
+    // Never lowers the limit, and an unlimited soft limit is left as it is.
+    if limits.current.is_none_or(|current| current >= target) {
+        return Ok(limits.current);
+    }
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: Some(target),
+            maximum: limits.maximum,
+        },
+    )?;
+    Ok(Some(target))
+}
 
 pub struct Server {
     listener: TcpListener,
@@ -54,7 +103,12 @@ impl Server {
     ///
     /// Fails when the registry, a certificate or key, or the listen address is unusable.
     pub async fn bind(config: &Config) -> Result<Self, BoxError> {
-        let registry = Registry::new(config.database.clone());
+        match raise_open_files_limit() {
+            Ok(limit) => tracing::info!(?limit, "open files limit"),
+            Err(err) => tracing::warn!(error = %err, "could not raise the open files limit"),
+        }
+        let registry = Registry::new(config.database.clone())
+            .with_max_lookups(config.limits.max_registry_lookups);
         registry.require_existing()?;
         registry.migrate()?;
         let tls = server_config(config, registry.clone())?;
@@ -227,5 +281,78 @@ async fn serve_connection(
     };
     if let Err(err) = result {
         tracing::debug!(error = %err, "connection ended with an error");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::process::{Resource, getrlimit};
+    use std::sync::mpsc;
+
+    #[test]
+    fn the_soft_open_files_limit_is_raised_as_far_as_the_system_allows() {
+        // `None` is unlimited: the largest of all.
+        let size = |limit: Option<u64>| limit.unwrap_or(u64::MAX);
+        // Start from a low soft limit, so that there is something to raise (briefly: the other
+        // tests keep running, and 4096 is far more than they open).
+        let low = getrlimit(Resource::Nofile);
+        if size(low.current) > 4096 && size(low.maximum) >= 4096 {
+            setrlimit(
+                Resource::Nofile,
+                Rlimit {
+                    current: Some(4096),
+                    maximum: low.maximum,
+                },
+            )
+            .unwrap();
+        }
+        let before = getrlimit(Resource::Nofile);
+        let raised = raise_open_files_limit().unwrap();
+        let after = getrlimit(Resource::Nofile);
+        assert_eq!(raised, after.current);
+        assert!(
+            size(after.current) >= size(before.current),
+            "{before:?} -> {after:?}"
+        );
+        let wanted = after.maximum.unwrap_or(OPEN_FILES_WHEN_UNLIMITED);
+        assert!(size(after.current) >= wanted, "{after:?}");
+        // Idempotent: a second call finds nothing left to raise.
+        assert_eq!(raise_open_files_limit().unwrap(), raised);
+    }
+
+    #[test]
+    fn the_runtime_caps_its_blocking_threads() {
+        // With two blocking threads, a third blocking job cannot start until one ends.
+        let runtime = build_runtime(2).unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Arc::new(std::sync::Mutex::new(held));
+        let (started, running) = mpsc::channel::<u8>();
+        for id in 0..3u8 {
+            let (held, started) = (held.clone(), started.clone());
+            runtime.spawn_blocking(move || {
+                started.send(id).unwrap();
+                let _ = held.lock().unwrap().recv();
+            });
+        }
+        let first = running.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The first job holds the receiver lock, the second waits on it; the third has no thread.
+        let second = running.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(running.recv_timeout(Duration::from_millis(300)).is_err());
+        drop(release);
+        let third = running.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            [first, second, third]
+                .iter()
+                .map(|n| u32::from(*n))
+                .sum::<u32>(),
+            3
+        );
+    }
+
+    #[test]
+    fn the_server_runtime_is_built_with_the_configured_pool_size() {
+        let runtime = runtime().unwrap();
+        assert_eq!(runtime.block_on(async { 7 }), 7);
     }
 }

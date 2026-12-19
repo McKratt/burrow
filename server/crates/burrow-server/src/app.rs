@@ -51,8 +51,9 @@ pub fn router(registry: Registry, photos: Arc<Photos>) -> Router {
 
 /// Re-check the registry for every request, so a revoked device or disabled
 /// user is cut off at its next request even on a connection opened earlier.
-/// Fail closed: no fingerprint, no answer or a denial all stop the request here,
-/// and a denial also closes the connection.
+/// Fail closed: no fingerprint, no answer or a denial all stop the request here, and every
+/// refusal also closes the connection. A denial is a 403; no answer (registry down, or
+/// lookups saturated) is a 503.
 async fn require_registered_device(
     State(registry): State<Registry>,
     mut request: Request,
@@ -65,18 +66,23 @@ async fn require_registered_device(
     else {
         return refuse(StatusCode::UNAUTHORIZED, close, version);
     };
-    let lookup =
-        tokio::task::spawn_blocking(move || registry.lookup_device(&fingerprint, unix_now())).await;
-    match lookup {
-        Ok(Ok(Some(user))) => {
+    match registry
+        .lookup_device_limited(&fingerprint, unix_now())
+        .await
+    {
+        Ok(Some(user)) => {
             request.extensions_mut().insert(user);
             next.run(request).await
         }
-        Ok(Ok(None)) => refuse(StatusCode::FORBIDDEN, close, version),
-        // The registry (or its worker task) failed: refuse rather than guess.
-        Ok(Err(_)) | Err(_) => {
-            tracing::warn!("registry lookup failed; refusing the request");
-            refuse(StatusCode::FORBIDDEN, close, version)
+        Ok(None) => refuse(StatusCode::FORBIDDEN, close, version),
+        // No answer is not a revocation: 503 tells the client to retry later, and the request
+        // is still refused (fail closed).
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                "registry lookup gave no answer; refusing the request"
+            );
+            refuse(StatusCode::SERVICE_UNAVAILABLE, close, version)
         }
     }
 }
@@ -226,7 +232,84 @@ mod tests {
             registry: Registry::new(dir.path().join("absent.sqlite")),
             _dir: dir,
         };
-        assert_eq!(call(&broken, Some("aa11"), "/v1/whoami", None).await.0, 403);
+        // An outage is not a revocation: 503, so clients retry later instead of giving up.
+        assert_eq!(call(&broken, Some("aa11"), "/v1/whoami", None).await.0, 503);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_device_and_a_disabled_user_are_still_403() {
+        let env = env();
+        let carol = env.registry.insert_user("carol", "/srv/carol").unwrap();
+        env.registry
+            .insert_device("cc33", carol, "tablet", 0, unix_now() + 1000)
+            .unwrap();
+        env.registry.revoke_device("aa11", 1).unwrap();
+        env.registry.disable_user(carol, 1).unwrap();
+        assert_eq!(call(&env, Some("aa11"), "/v1/whoami", None).await.0, 403);
+        assert_eq!(call(&env, Some("cc33"), "/v1/whoami", None).await.0, 403);
+    }
+
+    #[tokio::test]
+    async fn saturated_registry_lookups_are_refused_with_503_and_the_connection_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().join("registry.sqlite")).with_max_lookups(1);
+        registry.migrate().unwrap();
+        let alice = registry.insert_user("alice", "/srv/alice").unwrap();
+        registry
+            .insert_device("aa11", alice, "phone", 0, unix_now() + 1000)
+            .unwrap();
+        let env = Env {
+            _dir: dir,
+            registry,
+        };
+        let held = env.registry.lookups.clone().try_acquire_owned().unwrap();
+        let mut request = request_from("GET", "/v1/whoami", "aa11");
+        let notify = Arc::new(Notify::new());
+        request
+            .extensions_mut()
+            .insert(CloseConnection(notify.clone()));
+        let response = send(&env, request).await;
+        assert_eq!(response.status(), 503);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), notify.notified())
+                .await
+                .is_ok(),
+            "the connection must be told to shut down"
+        );
+        drop(held);
+        assert_eq!(call(&env, Some("aa11"), "/v1/whoami", None).await.0, 200);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_concurrent_requests_from_one_device_do_not_starve_another_device() {
+        let env = env();
+        let carol = env.registry.insert_user("carol", "/srv/carol").unwrap();
+        env.registry
+            .insert_device("cc33", carol, "tablet", 0, unix_now() + 1000)
+            .unwrap();
+        let env = Env {
+            registry: env.registry.clone().with_max_lookups(16),
+            ..env
+        };
+        let app = app(&env);
+        let one = |fingerprint: &'static str| {
+            let app = app.clone();
+            tokio::spawn(async move {
+                app.oneshot(request_from("GET", "/v1/whoami", fingerprint))
+                    .await
+                    .unwrap()
+                    .status()
+            })
+        };
+        // The most one device can have in flight: 8 connections of 16 HTTP/2 streams each.
+        let flood: Vec<_> = (0..8 * 16).map(|_| one("aa11")).collect();
+        tokio::task::yield_now().await;
+        assert_eq!(one("cc33").await.unwrap(), 200);
+        for request in flood {
+            // The flooder may be told to come back later, but is never misidentified.
+            let status = request.await.unwrap();
+            assert!(status == 200 || status == 503, "{status}");
+        }
     }
 
     async fn send(env: &Env, request: Request<Body>) -> axum::response::Response {

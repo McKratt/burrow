@@ -56,27 +56,40 @@ pub struct Limits {
     /// Most hashes accepted in one `have` request. Default 1000.
     pub max_hashes_per_have: usize,
     /// Photo uploads one user may write at once; further uploads wait for a slot, then
-    /// get a 503. Default 4.
+    /// get a 503. Must be below `max_share_ops_per_user`. Default 4.
     pub max_writes_per_user: usize,
+    /// Photo uploads written at once across all users. A writer holds a share slot for as
+    /// long as its client keeps sending, so this keeps slow uploaders from taking every
+    /// slot. Must be below `max_share_ops`. Default 16.
+    pub max_writes: usize,
     /// Seconds one phase of a storage request (waiting for a slot, a read, a write, an
     /// fsync) may take before the request is answered with 503. An upload can stay silent
     /// for three such phases in a row, so `3 * io_timeout_secs + 5` must be below
     /// `idle_timeout_secs`, or the client would see a reset instead of the 503. Default 10.
     pub io_timeout_secs: u64,
     /// Blocking operations on one user's share at once (reads and writes, hung ones included);
-    /// extra requests wait, then get a 503. Default 8.
+    /// extra requests wait, then get a 503. At most `max_share_ops`. Default 8.
     pub max_share_ops_per_user: usize,
     /// Blocking operations on all shares at once, so a hung mount can never exhaust the
     /// thread pool the registry check also uses. At most 256 (half the pool). Default 64.
     pub max_share_ops: usize,
+    /// Registry lookups (one SQLite connection, so one file descriptor, each) running at
+    /// once, for requests and handshakes together; extra ones wait briefly, then are
+    /// refused with a 503 or a failed handshake. At most 128. Default 16.
+    pub max_registry_lookups: usize,
 }
 
 /// Silence an upload can add up to, in units of `io_timeout_secs` (see that key).
 const SILENT_IO_PHASES: u64 = 3;
 /// Seconds of slack on top of the silent phases: scheduling and the registry check.
 const IDLE_MARGIN_SECS: u64 = 5;
-/// Tokio's blocking pool holds 512 threads; share I/O may use at most half of them.
-const MAX_SHARE_OPS_LIMIT: usize = 256;
+/// Size of the runtime's blocking thread pool. `main` builds the runtime with exactly this.
+pub const MAX_BLOCKING_THREADS: usize = 512;
+/// Share I/O may use at most half of the blocking pool.
+const MAX_SHARE_OPS_LIMIT: usize = MAX_BLOCKING_THREADS / 2;
+/// Registry lookups may use at most a quarter of the pool, so share I/O and lookups never
+/// fill it together.
+const MAX_REGISTRY_LOOKUPS_LIMIT: usize = MAX_BLOCKING_THREADS / 4;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -89,9 +102,11 @@ impl Default for Limits {
             max_connections_per_device: 8,
             max_hashes_per_have: 1000,
             max_writes_per_user: 4,
+            max_writes: 16,
             io_timeout_secs: 10,
             max_share_ops_per_user: 8,
             max_share_ops: 64,
+            max_registry_lookups: 16,
         }
     }
 }
@@ -136,6 +151,8 @@ impl Limits {
             ("io_timeout_secs", self.io_timeout_secs == 0),
             ("max_share_ops_per_user", self.max_share_ops_per_user == 0),
             ("max_share_ops", self.max_share_ops == 0),
+            ("max_writes", self.max_writes == 0),
+            ("max_registry_lookups", self.max_registry_lookups == 0),
         ];
         if let Some((key, _)) = checks.iter().find(|(_, zero)| *zero) {
             return Err(ConfigError::Invalid(format!(
@@ -153,10 +170,35 @@ impl Limits {
                  must be less than limits.idle_timeout_secs"
             )));
         }
-        if self.max_share_ops > MAX_SHARE_OPS_LIMIT {
-            return Err(ConfigError::Invalid(format!(
-                "limits.max_share_ops must be at most {MAX_SHARE_OPS_LIMIT}"
-            )));
+        let bounds = [
+            (
+                "max_share_ops",
+                self.max_share_ops > MAX_SHARE_OPS_LIMIT,
+                format!("at most {MAX_SHARE_OPS_LIMIT}"),
+            ),
+            (
+                "max_registry_lookups",
+                self.max_registry_lookups > MAX_REGISTRY_LOOKUPS_LIMIT,
+                format!("at most {MAX_REGISTRY_LOOKUPS_LIMIT}"),
+            ),
+            (
+                "max_share_ops_per_user",
+                self.max_share_ops_per_user > self.max_share_ops,
+                "at most limits.max_share_ops".to_owned(),
+            ),
+            (
+                "max_writes_per_user",
+                self.max_writes_per_user >= self.max_share_ops_per_user,
+                "less than limits.max_share_ops_per_user".to_owned(),
+            ),
+            (
+                "max_writes",
+                self.max_writes >= self.max_share_ops,
+                "less than limits.max_share_ops".to_owned(),
+            ),
+        ];
+        if let Some((key, _, must)) = bounds.iter().find(|(_, broken, _)| *broken) {
+            return Err(ConfigError::Invalid(format!("limits.{key} must be {must}")));
         }
         Ok(())
     }
@@ -261,6 +303,8 @@ mod tests {
         assert_eq!(cfg.limits.io_timeout_secs, 10);
         assert_eq!(cfg.limits.max_share_ops_per_user, 8);
         assert_eq!(cfg.limits.max_share_ops, 64);
+        assert_eq!(cfg.limits.max_writes, 16);
+        assert_eq!(cfg.limits.max_registry_lookups, 16);
         assert_eq!(cfg.storage_root, std::path::PathBuf::from("/srv/burrow"));
     }
 
@@ -282,6 +326,8 @@ mod tests {
             io_timeout_secs = 2
             max_share_ops_per_user = 5
             max_share_ops = 9
+            max_writes = 4
+            max_registry_lookups = 3
             "#
         );
         let cfg = Config::parse(&text).unwrap();
@@ -298,6 +344,8 @@ mod tests {
         assert_eq!(cfg.limits.io_timeout(), Duration::from_secs(2));
         assert_eq!(cfg.limits.max_share_ops_per_user, 5);
         assert_eq!(cfg.limits.max_share_ops, 9);
+        assert_eq!(cfg.limits.max_writes, 4);
+        assert_eq!(cfg.limits.max_registry_lookups, 3);
     }
 
     #[test]
@@ -337,6 +385,8 @@ mod tests {
             "io_timeout_secs",
             "max_share_ops_per_user",
             "max_share_ops",
+            "max_writes",
+            "max_registry_lookups",
         ] {
             let err = Config::parse(&format!("{MINIMAL}\n[limits]\n{key} = 0\n")).unwrap_err();
             assert!(err.to_string().contains(key), "{key}: {err}");
@@ -368,6 +418,84 @@ mod tests {
         assert!(parse(256).is_ok());
         let err = parse(257).unwrap_err();
         assert!(err.to_string().contains("max_share_ops"), "{err}");
+    }
+
+    #[test]
+    fn the_write_and_operation_caps_must_nest() {
+        // max_writes_per_user < max_share_ops_per_user <= max_share_ops, and
+        // max_writes < max_share_ops: some slots must stay free for reads whatever the writers do.
+        let parse = |writes_user: u64, ops_user: u64, ops: u64, writes: u64| {
+            Config::parse(&format!(
+                "{MINIMAL}\n[limits]\nmax_writes_per_user = {writes_user}\n\
+                 max_share_ops_per_user = {ops_user}\nmax_share_ops = {ops}\nmax_writes = {writes}\n"
+            ))
+        };
+        assert!(parse(2, 3, 10, 9).is_ok());
+        assert!(parse(2, 3, 3, 2).is_ok());
+        for (case, writes_user, ops_user, ops, writes, key) in [
+            (
+                "per-user writes reach per-user ops",
+                3,
+                3,
+                10,
+                5,
+                "max_writes_per_user",
+            ),
+            (
+                "per-user writes above per-user ops",
+                4,
+                3,
+                10,
+                5,
+                "max_writes_per_user",
+            ),
+            (
+                "per-user ops above the global cap",
+                2,
+                11,
+                10,
+                5,
+                "max_share_ops_per_user",
+            ),
+            (
+                "global writes reach the global cap",
+                2,
+                3,
+                10,
+                10,
+                "max_writes",
+            ),
+            (
+                "global writes above the global cap",
+                2,
+                3,
+                10,
+                11,
+                "max_writes",
+            ),
+        ] {
+            let err = parse(writes_user, ops_user, ops, writes).unwrap_err();
+            assert!(err.to_string().contains(key), "{case}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_registry_lookup_cap_is_bounded() {
+        let parse = |n: u64| {
+            Config::parse(&format!(
+                "{MINIMAL}\n[limits]\nmax_registry_lookups = {n}\n"
+            ))
+        };
+        assert!(parse(MAX_REGISTRY_LOOKUPS_LIMIT as u64).is_ok());
+        let err = parse(MAX_REGISTRY_LOOKUPS_LIMIT as u64 + 1).unwrap_err();
+        assert!(err.to_string().contains("max_registry_lookups"), "{err}");
+    }
+
+    #[test]
+    fn share_operations_and_registry_lookups_always_fit_in_the_blocking_pool() {
+        // `main` builds the runtime with MAX_BLOCKING_THREADS threads; the registry check and
+        // the share I/O share that pool, so their worst cases together must stay below it.
+        const { assert!(MAX_SHARE_OPS_LIMIT + MAX_REGISTRY_LOOKUPS_LIMIT < MAX_BLOCKING_THREADS) };
     }
 
     #[test]
