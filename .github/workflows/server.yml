@@ -1,0 +1,56 @@
+# Server CI: runs the same checks as `mise run server:check` and then uploads
+# the coverage report to SonarCloud.
+#
+# Secret: SONARCLOUDKEY is the repository secret that holds the SonarCloud
+# token. It is passed to the scan step only and is never echoed.
+# Prerequisite: Automatic Analysis must be disabled in SonarCloud for this
+# project, otherwise SonarCloud and this workflow both analyze the project.
+#
+# Every third-party action is pinned to a full commit SHA. Update the SHA and
+# the tag comment together when upgrading.
+
+name: server
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: server checks
+    runs-on: ubuntu-latest
+    env:
+      # mise.toml also lists the iOS tooling, which does not exist on Linux.
+      # Ignore it here so `mise install` only installs what the server needs.
+      MISE_DISABLE_TOOLS: swift,swiftlint,swiftformat,xcbeautify,github:plantuml/plantuml
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # SonarCloud needs the full history for blame and new-code detection.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run server checks
+        run: mise run server:check
+
+      - name: SonarCloud scan
+        # Secrets are not available to pull requests from forks, so the scan is
+        # skipped for them. The checks above still run for every event.
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONARCLOUDKEY }}

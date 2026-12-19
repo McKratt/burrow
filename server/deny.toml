@@ -1,0 +1,60 @@
+# cargo-deny configuration for the Burrow server.
+# Checked by `mise run server:audit` (cargo deny check) and by CI.
+# Format of cargo-deny 0.22.x. Keep the policy strict: security first.
+
+[graph]
+# Evaluate every feature so that no optional dependency escapes the checks.
+all-features = true
+
+[advisories]
+# Vulnerability advisories are always errors in cargo-deny 0.22 (the old
+# `vulnerability` key was removed). Unmaintained and unsound advisories take a
+# scope in this version, not a level: "all" checks every crate in the graph.
+unmaintained = "all"
+unsound = "all"
+# A yanked release is withdrawn by its author, usually for a security or
+# correctness problem, so it is refused.
+yanked = "deny"
+# No advisory is ignored. Add an entry here only with a documented reason and
+# a plan to remove it.
+ignore = []
+
+[licenses]
+# Only permissive licenses are accepted. Do not widen this list without review.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+# The workspace crates are not published and carry no license; the project has
+# not chosen one yet. Third-party crates are still checked in full.
+ignore = true
+
+[bans]
+# Duplicate versions are reported as warnings, not failures.
+multiple-versions = "warn"
+# Wildcard version requirements ("*") are never acceptable.
+wildcards = "deny"
+# The server uses rustls only. OpenSSL and native-tls are not allowed, and
+# rustls-pemfile is unmaintained (use rustls-pki-types instead).
+deny = [
+    { crate = "openssl", reason = "Use rustls only; no OpenSSL." },
+    { crate = "openssl-sys", reason = "Use rustls only; no OpenSSL." },
+    { crate = "native-tls", reason = "Use rustls only; no platform TLS." },
+    { crate = "rustls-pemfile", reason = "Unmaintained; use rustls-pki-types PEM loading." },
+]
+
+[sources]
+# Dependencies may only come from crates.io. Any other registry or git source
+# is refused.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
