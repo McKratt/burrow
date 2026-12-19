@@ -1,0 +1,13 @@
+{
+  "enabledPlugins": {
+    "workflow-audit@anthropic-plugin-directory": true,
+    "radar-suite@anthropic-plugin-directory": true,
+    "swift-lsp-msapps-mobile@anthropic-plugin-directory": true,
+    "rust-analyzer-lsp@anthropic-plugin-directory": true,
+    "security-guidance@claude-plugins-official": true,
+    "swift-lsp-anthropics@anthropic-plugin-directory": true,
+    "mk-plantuml@mckratt-plugins": true,
+    "clean-architecture@anthropic-plugin-directory": true,
+    "commit-message-lint@anthropic-plugin-directory": true
+  }
+}
