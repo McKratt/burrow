@@ -9,7 +9,7 @@
 use std::{
     fmt, fs, io,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -141,23 +141,54 @@ impl Registry {
 
     /// Create the file if needed (mode 0600), switch it to WAL and apply migrations.
     ///
+    /// Everything about file permissions is settled before SQLite opens anything:
+    /// SQLite gives the `-wal` and `-shm` files the mode of the main file. A registry
+    /// directory writable by group or others is refused, since anyone who can write
+    /// there can swap the registry (and so the whole trust decision) for their own.
+    ///
     /// # Errors
     ///
-    /// Fails when the file cannot be created or migrated.
+    /// Fails when the directory is not private enough, or the file cannot be
+    /// created, secured or migrated.
     pub fn migrate(&self) -> Result<(), RegistryError> {
-        // Create the file private from the start: SQLite gives the -wal and -shm
-        // files the mode of the main database file.
-        fs::OpenOptions::new()
+        self.require_private_directory()?;
+        let main = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
             .open(&self.path)?;
+        main.set_permissions(fs::Permissions::from_mode(0o600))?;
+        for suffix in ["-wal", "-shm"] {
+            let mut side = self.path.clone().into_os_string();
+            side.push(suffix);
+            match fs::set_permissions(&side, fs::Permissions::from_mode(0o600)) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+                _ => {}
+            }
+        }
         let mut conn = self.writer()?;
         conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?;
         migrations()
             .to_latest(&mut conn)
             .map_err(RegistryError::Migration)?;
-        fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+
+    fn require_private_directory(&self) -> Result<(), RegistryError> {
+        let directory = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if fs::metadata(directory)?.permissions().mode() & 0o022 != 0 {
+            return Err(RegistryError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "directory {} is writable by group or others; refusing to keep the registry there",
+                    directory.display()
+                ),
+            )));
+        }
         Ok(())
     }
 
@@ -341,6 +372,56 @@ mod tests {
                 "{suffix} must not be group or world accessible"
             );
         }
+    }
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_preexisting_wide_file_and_its_side_files_are_made_private_before_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.sqlite");
+        // An older, careless setup: a WAL database still open, everything mode 0644.
+        let open = rusqlite::Connection::open(&path).unwrap();
+        open.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))
+            .unwrap();
+        open.execute_batch("CREATE TABLE leftover(x)").unwrap();
+        let side_files: Vec<_> = ["", "-wal", "-shm"]
+            .iter()
+            .map(|suffix| dir.path().join(format!("registry.sqlite{suffix}")))
+            .collect();
+        for file in &side_files {
+            std::fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        Registry::new(path).migrate().unwrap();
+
+        for file in &side_files {
+            assert_eq!(mode_of(file), 0o600, "{file:?}");
+        }
+        drop(open);
+    }
+
+    #[test]
+    fn a_registry_directory_writable_by_group_or_others_is_refused() {
+        for mode in [0o770, 0o707, 0o777, 0o720] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+            let path = dir.path().join("registry.sqlite");
+            let err = Registry::new(path.clone()).migrate().unwrap_err();
+            assert!(err.to_string().contains("writable"), "{mode:o}: {err}");
+            assert!(!path.exists(), "{mode:o}: nothing may be created");
+        }
+    }
+
+    #[test]
+    fn a_registry_directory_readable_by_others_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        Registry::new(dir.path().join("registry.sqlite"))
+            .migrate()
+            .unwrap();
     }
 
     #[test]

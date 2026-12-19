@@ -1,6 +1,6 @@
 //! TLS 1.3 server configuration and the registry-aware client certificate verifier.
 
-use std::{path::Path, sync::Arc};
+use std::{fs::File, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
 use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, ServerConfig,
@@ -50,12 +50,29 @@ pub fn load_ca_cert(path: &Path) -> Result<CertificateDer<'static>, BoxError> {
 
 /// Load a PEM private key (PKCS#8, PKCS#1 or SEC1).
 ///
+/// Like ssh, refuse a key file that group or others can access: a key anyone on
+/// the host can read is not a secret. The check and the read use the same open file.
+///
 /// # Errors
 ///
-/// Fails when the file cannot be read or holds no usable key.
+/// Fails when the file cannot be read, is accessible by group or others, or holds no usable key.
 pub fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, BoxError> {
-    PrivateKeyDer::from_pem_file(path)
-        .map_err(|err| format!("cannot read private key {}: {err}", path.display()).into())
+    let shown = path.display();
+    let (mut file, mode) = File::open(path)
+        .and_then(|file| {
+            let mode = file.metadata()?.permissions().mode();
+            Ok((file, mode))
+        })
+        .map_err(|err| format!("cannot read private key {shown}: {err}"))?;
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "private key {shown} is accessible by group or others (mode {:03o}); run `chmod 600 {shown}`",
+            mode & 0o777
+        )
+        .into());
+    }
+    PrivateKeyDer::from_pem_reader(&mut file)
+        .map_err(|err| format!("cannot read private key {shown}: {err}").into())
 }
 
 /// Wraps the standard `WebPki` client verifier and, once the certificate chain

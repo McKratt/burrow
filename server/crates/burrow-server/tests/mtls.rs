@@ -409,15 +409,19 @@ async fn connections_beyond_the_cap_wait_until_a_slot_frees_up() {
     assert!(waited >= Duration::from_millis(500), "{waited:?}");
 }
 
-#[tokio::test]
-async fn http2_is_negotiated_and_served() {
-    use http_body_util::{BodyExt, Empty};
+type H2Sender = hyper::client::conn::http2::SendRequest<http_body_util::Empty<hyper::body::Bytes>>;
+
+/// An HTTP/2 client over mTLS; the returned task ends when the connection does.
+async fn h2_client(
+    fixture: &Fixture,
+    addr: std::net::SocketAddr,
+    identity: &common::Identity,
+) -> (H2Sender, tokio::task::JoinHandle<()>) {
     use hyper_util::rt::{TokioExecutor, TokioIo};
 
-    let (fixture, server) = fixture().await;
-    let mut config = fixture.client_config(Some(&fixture.alice));
+    let mut config = fixture.client_config(Some(identity));
     config.alpn_protocols = vec![b"h2".to_vec()];
-    let tcp = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
         .connect(
             rustls::pki_types::ServerName::try_from("localhost").unwrap(),
@@ -426,18 +430,37 @@ async fn http2_is_negotiated_and_served() {
         .await
         .unwrap();
     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
-    let (mut sender, connection) =
+    let (sender, connection) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
             .await
             .unwrap();
-    tokio::spawn(connection);
+    (
+        sender,
+        tokio::spawn(async move {
+            let _ = connection.await;
+        }),
+    )
+}
+
+async fn h2_whoami(sender: &mut H2Sender) -> (u16, String) {
+    use http_body_util::{BodyExt, Empty};
+
     let request = hyper::Request::get("https://localhost/v1/whoami")
         .body(Empty::<hyper::body::Bytes>::new())
         .unwrap();
     let response = sender.send_request(request).await.unwrap();
-    assert_eq!(response.status(), 200);
+    let status = response.status().as_u16();
     let body = response.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(json_field(&String::from_utf8_lossy(&body), "user"), "alice");
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn http2_is_negotiated_and_served() {
+    let (fixture, server) = fixture().await;
+    let (mut sender, _connection) = h2_client(&fixture, server.addr, &fixture.alice).await;
+    let (status, body) = h2_whoami(&mut sender).await;
+    assert_eq!(status, 200);
+    assert_eq!(json_field(&body, "user"), "alice");
 }
 
 #[tokio::test]
@@ -487,13 +510,233 @@ async fn an_authenticated_connection_that_never_sends_a_request_is_dropped() {
     let server = fixture.start().await;
     let config = fixture.client_config(Some(&fixture.alice));
     let addr = server.addr;
-    let elapsed = blocking(move || {
+    let (elapsed, outcome) = blocking(move || {
         let mut client = Client::open(addr, config);
         client.handshake().unwrap();
         let started = Instant::now();
-        let _ = client.read_to_end();
-        started.elapsed()
+        let outcome = client.read_to_end();
+        (started.elapsed(), outcome)
     })
     .await;
-    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    // Dropped by the header timeout, not refused at once: a rejected alice would also be
+    // "quick", so check the wait and that no TLS alert came back.
+    assert!(
+        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(4),
+        "{elapsed:?}"
+    );
+    match outcome {
+        Ok(bytes) => assert!(bytes.is_empty(), "the server sent data to a silent client"),
+        Err(err) => assert!(!err.to_string().contains("alert"), "TLS alert: {err}"),
+    }
+}
+
+fn limits(f: impl FnOnce(&mut Limits)) -> FixtureOptions {
+    let mut limits = Limits {
+        // Keep the header timeout out of the way of the timeouts under test.
+        header_read_timeout_secs: 60,
+        ..Limits::default()
+    };
+    f(&mut limits);
+    FixtureOptions {
+        limits,
+        ..FixtureOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn a_silent_authenticated_http1_connection_is_closed_after_the_idle_timeout() {
+    let fixture = Fixture::new(limits(|l| l.idle_timeout_secs = 1));
+    let server = fixture.start().await;
+    let config = fixture.client_config(Some(&fixture.alice));
+    let addr = server.addr;
+    let (elapsed, outcome) = blocking(move || {
+        let mut client = Client::open(addr, config);
+        client.handshake().unwrap();
+        let started = Instant::now();
+        let outcome = client.read_to_end();
+        (started.elapsed(), outcome)
+    })
+    .await;
+    assert!(
+        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(4),
+        "{elapsed:?}"
+    );
+    let ended_by_close = match outcome {
+        Ok(bytes) => bytes.is_empty(),
+        Err(err) => !err.to_string().contains("alert"),
+    };
+    assert!(ended_by_close, "must be a plain close, not a TLS alert");
+}
+
+#[tokio::test]
+async fn a_silent_authenticated_http2_connection_is_closed_after_the_idle_timeout() {
+    let fixture = Fixture::new(limits(|l| l.idle_timeout_secs = 1));
+    let server = fixture.start().await;
+    let (mut sender, connection) = h2_client(&fixture, server.addr, &fixture.alice).await;
+    // Prove the connection works, then go silent.
+    assert_eq!(h2_whoami(&mut sender).await.0, 200);
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(4), connection)
+        .await
+        .expect("the server must close the silent connection")
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(900));
+}
+
+#[tokio::test]
+async fn a_connection_that_keeps_trickling_data_is_not_cut_by_the_idle_timeout() {
+    let fixture = Fixture::new(limits(|l| l.idle_timeout_secs = 1));
+    let server = fixture.start().await;
+    let config = fixture.client_config(Some(&fixture.alice));
+    let addr = server.addr;
+    let (elapsed, response) = blocking(move || {
+        let mut client = Client::open(addr, config);
+        client.handshake().unwrap();
+        let started = Instant::now();
+        let request = b"GET /v1/whoami HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let (slow, rest) = request.split_at(6);
+        for byte in slow {
+            client.send_raw(&[*byte]).unwrap();
+            std::thread::sleep(Duration::from_millis(400)); // 2.4 s in total, gaps under 1 s
+        }
+        client.send_raw(rest).unwrap();
+        (started.elapsed(), client.read_response().unwrap())
+    })
+    .await;
+    assert!(elapsed > Duration::from_secs(2), "{elapsed:?}");
+    assert_eq!(response.status, 200);
+}
+
+/// Open `count` connections for `identity` that each completed one request and stay open.
+async fn open_connections(
+    fixture: &Fixture,
+    addr: std::net::SocketAddr,
+    identity: &common::Identity,
+    count: usize,
+) -> Vec<Client> {
+    let config = fixture.client_config(Some(identity));
+    blocking(move || {
+        (0..count)
+            .map(|_| {
+                let mut client = Client::open(addr, config.clone());
+                assert_eq!(client.get("/v1/whoami").unwrap().status, 200);
+                client
+            })
+            .collect()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_device_cannot_exceed_its_connection_cap_but_another_device_can_connect() {
+    let fixture = Fixture::new(limits(|l| l.max_connections_per_device = 2));
+    let server = fixture.start().await;
+    let addr = server.addr;
+    let mut held = open_connections(&fixture, addr, &fixture.alice, 2).await;
+
+    // The excess connection is closed without being served.
+    let config = fixture.client_config(Some(&fixture.alice));
+    let third = blocking(move || Client::open(addr, config).get("/v1/whoami")).await;
+    assert!(
+        third.is_err(),
+        "third connection must not be served: {third:?}"
+    );
+
+    // Another device is unaffected.
+    let bob = open_connections(&fixture, addr, &fixture.bob, 1).await;
+    assert_eq!(bob.len(), 1);
+
+    // Closing one of alice's connections frees a slot for a new one.
+    drop(held.pop());
+    let config = fixture.client_config(Some(&fixture.alice));
+    let retried = blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(response) = Client::open(addr, config.clone()).get("/v1/whoami") {
+                break response.status;
+            }
+            assert!(Instant::now() < deadline, "the freed slot never came back");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    })
+    .await;
+    assert_eq!(retried, 200);
+}
+
+#[tokio::test]
+async fn an_excess_connection_gives_its_global_slot_back_at_once() {
+    let fixture = Fixture::new(limits(|l| {
+        l.max_connections = 2;
+        l.max_connections_per_device = 1;
+    }));
+    let server = fixture.start().await;
+    let addr = server.addr;
+    let _alice = open_connections(&fixture, addr, &fixture.alice, 1).await;
+    let config = fixture.client_config(Some(&fixture.alice));
+    assert!(
+        blocking(move || Client::open(addr, config).get("/v1/whoami"))
+            .await
+            .is_err()
+    );
+    // Were the refused connection's slot kept, bob would wait behind the global cap.
+    let bob = open_connections(&fixture, addr, &fixture.bob, 1).await;
+    assert_eq!(bob.len(), 1);
+}
+
+#[tokio::test]
+async fn a_denied_http1_request_ends_the_connection() {
+    let (fixture, server) = fixture().await;
+    let config = fixture.client_config(Some(&fixture.alice));
+    let addr = server.addr;
+    let mut client = Client::open(addr, config);
+    let (mut client, first) = blocking(move || {
+        let first = client.get("/v1/whoami").unwrap();
+        (client, first)
+    })
+    .await;
+    assert_eq!(first.status, 200);
+
+    fixture
+        .registry
+        .revoke_device(
+            &fixture.alice.fingerprint,
+            burrow_server::registry::unix_now(),
+        )
+        .unwrap();
+
+    let (second, ended_in, rest) = blocking(move || {
+        let second = client.get("/v1/whoami").unwrap();
+        let started = Instant::now();
+        let rest = client.read_to_end();
+        (second, started.elapsed(), rest)
+    })
+    .await;
+    assert_eq!(second.status, 403);
+    assert!(second.head.contains("connection: close"), "{}", second.head);
+    assert!(
+        ended_in < Duration::from_secs(3),
+        "the server kept the connection open"
+    );
+    assert!(rest.map_or(true, |bytes| bytes.is_empty()));
+}
+
+#[tokio::test]
+async fn a_denied_http2_request_shuts_the_connection_down() {
+    let (fixture, server) = fixture().await;
+    let (mut sender, connection) = h2_client(&fixture, server.addr, &fixture.alice).await;
+    assert_eq!(h2_whoami(&mut sender).await.0, 200);
+
+    fixture
+        .registry
+        .revoke_device(
+            &fixture.alice.fingerprint,
+            burrow_server::registry::unix_now(),
+        )
+        .unwrap();
+
+    assert_eq!(h2_whoami(&mut sender).await.0, 403);
+    tokio::time::timeout(Duration::from_secs(3), connection)
+        .await
+        .expect("the server must end the connection after the denial")
+        .unwrap();
 }

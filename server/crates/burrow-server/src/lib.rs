@@ -3,6 +3,8 @@
 pub mod app;
 pub mod cli;
 pub mod config;
+mod device_slots;
+mod idle;
 pub mod logging;
 pub mod registry;
 pub mod server;

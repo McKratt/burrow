@@ -7,15 +7,18 @@
 //! learn who is calling only through that extractor, never from the request
 //! contents, so no header, path or body can name or change the user.
 
+use std::sync::Arc;
+
 use axum::{
     Json, Router,
     extract::{FromRequestParts, Request, State},
-    http::{StatusCode, request::Parts},
+    http::{HeaderValue, StatusCode, Version, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Serialize;
+use tokio::sync::Notify;
 
 use crate::registry::{AuthenticatedUser, Registry, unix_now};
 
@@ -23,28 +26,38 @@ use crate::registry::{AuthenticatedUser, Registry, unix_now};
 #[derive(Clone)]
 pub(crate) struct DeviceFingerprint(pub(crate) String);
 
+/// Lets the request layer ask the accept loop to shut this connection down.
+#[derive(Clone)]
+pub(crate) struct CloseConnection(pub(crate) Arc<Notify>);
+
+/// The routes alone: private, so none can be served without the registry layer.
+fn routes() -> Router {
+    Router::new().route("/v1/whoami", get(whoami))
+}
+
 /// Build the application. Every route, and the fallback, sits behind the registry layer.
 pub fn router(registry: Registry) -> Router {
-    Router::new()
-        .route("/v1/whoami", get(whoami))
-        .layer(middleware::from_fn_with_state(
-            registry,
-            require_registered_device,
-        ))
+    routes().layer(middleware::from_fn_with_state(
+        registry,
+        require_registered_device,
+    ))
 }
 
 /// Re-check the registry for every request, so a revoked device or disabled
 /// user is cut off at its next request even on a connection opened earlier.
-/// Fail closed: no fingerprint, no answer or a denial all stop the request here.
+/// Fail closed: no fingerprint, no answer or a denial all stop the request here,
+/// and a denial also closes the connection.
 async fn require_registered_device(
     State(registry): State<Registry>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    let close = request.extensions().get::<CloseConnection>().cloned();
+    let version = request.version();
     let Some(DeviceFingerprint(fingerprint)) =
         request.extensions().get::<DeviceFingerprint>().cloned()
     else {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return refuse(StatusCode::UNAUTHORIZED, close, version);
     };
     let lookup =
         tokio::task::spawn_blocking(move || registry.lookup_device(&fingerprint, unix_now())).await;
@@ -53,13 +66,28 @@ async fn require_registered_device(
             request.extensions_mut().insert(user);
             next.run(request).await
         }
-        Ok(Ok(None)) => StatusCode::FORBIDDEN.into_response(),
+        Ok(Ok(None)) => refuse(StatusCode::FORBIDDEN, close, version),
         // The registry (or its worker task) failed: refuse rather than guess.
         Ok(Err(_)) | Err(_) => {
             tracing::warn!("registry lookup failed; refusing the request");
-            StatusCode::FORBIDDEN.into_response()
+            refuse(StatusCode::FORBIDDEN, close, version)
         }
     }
+}
+
+/// A refusal that also ends the connection: `Connection: close` for HTTP/1 (the header
+/// does not exist in HTTP/2), and a shutdown signal to the accept loop for both.
+fn refuse(status: StatusCode, close: Option<CloseConnection>, version: Version) -> Response {
+    let mut response = status.into_response();
+    if version <= Version::HTTP_11 {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    if let Some(CloseConnection(notify)) = close {
+        notify.notify_one();
+    }
+    response
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for AuthenticatedUser {
@@ -93,6 +121,7 @@ mod tests {
     use crate::registry::unix_now;
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
+    use std::time::Duration;
     use tower::ServiceExt;
 
     struct Env {
@@ -187,6 +216,112 @@ mod tests {
             _dir: dir,
         };
         assert_eq!(call(&broken, Some("aa11"), "/v1/whoami", None).await.0, 403);
+    }
+
+    async fn send(env: &Env, request: Request<Body>) -> axum::response::Response {
+        router(env.registry.clone()).oneshot(request).await.unwrap()
+    }
+
+    fn request_from(method: &str, uri: &str, fingerprint: &str) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(DeviceFingerprint(fingerprint.to_owned()));
+        request
+    }
+
+    #[tokio::test]
+    async fn no_route_method_or_path_escapes_the_registry_check() {
+        let env = env();
+        let alice = env.registry.lookup_device("aa11", 0).unwrap().unwrap();
+        env.registry
+            .insert_device("rv11", alice.user_id(), "old phone", 0, unix_now() + 1000)
+            .unwrap();
+        env.registry.revoke_device("rv11", 1).unwrap();
+        let probes = [
+            ("GET", "/v1/whoami"),
+            ("POST", "/v1/whoami"),
+            ("OPTIONS", "/v1/whoami"),
+            ("GET", "/no/such/path"),
+            ("OPTIONS", "/no/such/path"),
+            ("DELETE", "/"),
+        ];
+        for (method, uri) in probes {
+            for refused in ["rv11", "zz99"] {
+                let response = send(&env, request_from(method, uri, refused)).await;
+                assert_eq!(response.status(), 403, "{method} {uri} as {refused}");
+            }
+            // Control: the registered device passes the layer (and gets the route's own answer).
+            let response = send(&env, request_from(method, uri, "aa11")).await;
+            assert_ne!(
+                response.status(),
+                403,
+                "{method} {uri} as the registered device"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_routes_alone_never_provide_an_identity() {
+        // `router()` is the only public way to reach `routes()`, and it adds the layer.
+        let response = routes()
+            .oneshot(Request::get("/v1/whoami").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+    }
+
+    async fn denial_signal(version: axum::http::Version) -> (axum::response::Response, bool) {
+        let env = env();
+        let mut request = request_from("GET", "/v1/whoami", "zz99");
+        *request.version_mut() = version;
+        let notify = Arc::new(Notify::new());
+        request
+            .extensions_mut()
+            .insert(CloseConnection(notify.clone()));
+        let response = send(&env, request).await;
+        let signalled = tokio::time::timeout(Duration::from_millis(100), notify.notified())
+            .await
+            .is_ok();
+        (response, signalled)
+    }
+
+    #[tokio::test]
+    async fn a_denial_closes_an_http1_connection() {
+        let (response, signalled) = denial_signal(axum::http::Version::HTTP_11).await;
+        assert_eq!(response.status(), 403);
+        assert_eq!(response.headers()["connection"], "close");
+        assert!(signalled, "the connection must be told to shut down");
+    }
+
+    #[tokio::test]
+    async fn a_denial_signals_shutdown_of_an_http2_connection_without_a_connection_header() {
+        let (response, signalled) = denial_signal(axum::http::Version::HTTP_2).await;
+        assert_eq!(response.status(), 403);
+        assert!(response.headers().get("connection").is_none());
+        assert!(signalled, "the connection must be told to shut down");
+    }
+
+    #[tokio::test]
+    async fn an_allowed_request_leaves_the_connection_open() {
+        let env = env();
+        let mut request = request_from("GET", "/v1/whoami", "aa11");
+        let notify = Arc::new(Notify::new());
+        request
+            .extensions_mut()
+            .insert(CloseConnection(notify.clone()));
+        let response = send(&env, request).await;
+        assert_eq!(response.status(), 200);
+        assert!(response.headers().get("connection").is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), notify.notified())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

@@ -6,19 +6,21 @@ use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use axum::{Extension, Router};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
-    server::{conn::auto::Builder, graceful::GracefulShutdown},
+    server::conn::auto::Builder,
     service::TowerToHyperService,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
 };
 use tokio_rustls::TlsAcceptor;
 
 use crate::{
     BoxError,
-    app::{DeviceFingerprint, router},
+    app::{CloseConnection, DeviceFingerprint, router},
     config::Config,
+    device_slots::DeviceSlots,
+    idle::IdleTimeout,
     registry::Registry,
     tls::server_config,
 };
@@ -27,9 +29,8 @@ use crate::{
 const H2_MAX_CONCURRENT_STREAMS: u32 = 100;
 /// Largest HTTP/2 header list (bytes) a client may send.
 const H2_MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
-/// HTTP/2 liveness pings, so a vanished peer does not hold a connection slot forever.
-const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
-const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+// No HTTP/2 liveness pings on purpose: a peer that answers pings would count as traffic
+// and keep a silent connection alive for ever. The idle timeout also catches vanished peers.
 /// How long open connections get to finish after the shutdown signal.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
@@ -40,6 +41,8 @@ pub struct Server {
     max_connections: usize,
     handshake_timeout: Duration,
     header_read_timeout: Duration,
+    idle_timeout: Duration,
+    max_connections_per_device: usize,
 }
 
 impl Server {
@@ -60,6 +63,8 @@ impl Server {
             max_connections: config.limits.max_connections,
             handshake_timeout: config.limits.handshake_timeout(),
             header_read_timeout: config.limits.header_read_timeout(),
+            idle_timeout: config.limits.idle_timeout(),
+            max_connections_per_device: config.limits.max_connections_per_device,
         })
     }
 
@@ -78,12 +83,16 @@ impl Server {
     /// Serve until `shutdown` completes, then stop accepting and let open connections finish.
     pub async fn run(self, shutdown: impl Future<Output = ()>) {
         let connections = Arc::new(Semaphore::new(self.max_connections));
-        let graceful = GracefulShutdown::new();
+        // Connections each hold a receiver; `closed()` below completes once they are all gone.
+        let (stop_connections, _) = watch::channel(());
         let this = Arc::new(Context {
             acceptor: self.acceptor,
             router: self.router,
             handshake_timeout: self.handshake_timeout,
             header_read_timeout: self.header_read_timeout,
+            idle_timeout: self.idle_timeout,
+            max_connections_per_device: self.max_connections_per_device,
+            device_slots: Arc::new(DeviceSlots::default()),
         });
         tokio::pin!(shutdown);
         tracing::info!(address = %self.listener.local_addr().map_or_else(|_| "?".into(), |a| a.to_string()), "listening");
@@ -105,7 +114,7 @@ impl Server {
                         this.clone(),
                         tcp,
                         permit,
-                        graceful.watcher(),
+                        stop_connections.subscribe(),
                     ));
                 }
                 Err(err) => {
@@ -117,7 +126,8 @@ impl Server {
 
         drop(self.listener);
         tracing::info!("shutting down");
-        if tokio::time::timeout(SHUTDOWN_GRACE, graceful.shutdown())
+        let _ = stop_connections.send(());
+        if tokio::time::timeout(SHUTDOWN_GRACE, stop_connections.closed())
             .await
             .is_err()
         {
@@ -131,13 +141,16 @@ struct Context {
     router: Router,
     handshake_timeout: Duration,
     header_read_timeout: Duration,
+    idle_timeout: Duration,
+    max_connections_per_device: usize,
+    device_slots: Arc<DeviceSlots>,
 }
 
 async fn serve_connection(
     context: Arc<Context>,
     tcp: TcpStream,
     permit: OwnedSemaphorePermit,
-    watcher: hyper_util::server::graceful::Watcher,
+    mut stop: watch::Receiver<()>,
 ) {
     let _permit = permit; // held until the connection ends, whatever the outcome
     let Ok(handshake) =
@@ -160,8 +173,21 @@ async fn serve_connection(
         );
         return;
     };
-    let fingerprint = DeviceFingerprint(burrow_pki::fingerprint(leaf));
-    let app = context.router.clone().layer(Extension(fingerprint));
+    let fingerprint = burrow_pki::fingerprint(leaf);
+    // The excess connection is dropped here, before anything is read from it.
+    let Some(_slot) = context
+        .device_slots
+        .admit(&fingerprint, context.max_connections_per_device)
+    else {
+        tracing::debug!("device is over its connection cap; dropping the connection");
+        return;
+    };
+    let close = Arc::new(Notify::new());
+    let app = context
+        .router
+        .clone()
+        .layer(Extension(DeviceFingerprint(fingerprint)))
+        .layer(Extension(CloseConnection(close.clone())));
 
     let mut builder = Builder::new(TokioExecutor::new());
     builder
@@ -172,11 +198,28 @@ async fn serve_connection(
         .http2()
         .timer(TokioTimer::new())
         .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
-        .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
-        .keep_alive_interval(H2_KEEP_ALIVE_INTERVAL)
-        .keep_alive_timeout(H2_KEEP_ALIVE_TIMEOUT);
-    let connection = builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(app));
-    if let Err(err) = watcher.watch(connection).await {
+        .max_header_list_size(H2_MAX_HEADER_LIST_SIZE);
+    let io = TokioIo::new(IdleTimeout::new(tls, context.idle_timeout));
+    let connection = builder.serve_connection(io, TowerToHyperService::new(app));
+    tokio::pin!(connection);
+
+    // Finish in-flight requests, then close: on server shutdown, or when the request
+    // layer denied a request (revoked device, disabled user).
+    let mut closing = false;
+    let result = loop {
+        tokio::select! {
+            result = connection.as_mut() => break result,
+            _ = stop.changed(), if !closing => {
+                closing = true;
+                connection.as_mut().graceful_shutdown();
+            }
+            () = close.notified(), if !closing => {
+                closing = true;
+                connection.as_mut().graceful_shutdown();
+            }
+        }
+    };
+    if let Err(err) = result {
         tracing::debug!(error = %err, "connection ended with an error");
     }
 }

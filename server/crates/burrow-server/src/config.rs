@@ -47,6 +47,12 @@ pub struct Limits {
     pub handshake_timeout_secs: u64,
     /// Seconds a client may take to send the headers of a request. Default 10.
     pub header_read_timeout_secs: u64,
+    /// Seconds a connection may go without any traffic (in either direction) before it is
+    /// closed. Any bytes moved reset it, so long transfers are never cut. Default 60.
+    pub idle_timeout_secs: u64,
+    /// Most connections one device (certificate) may hold at once; extra ones are closed
+    /// right after the handshake. Keep it well below `max_connections`. Default 8.
+    pub max_connections_per_device: usize,
     /// Most hashes accepted in one `have` request. Default 1000.
     pub max_hashes_per_have: usize,
 }
@@ -58,6 +64,8 @@ impl Default for Limits {
             max_connections: 256,
             handshake_timeout_secs: 10,
             header_read_timeout_secs: 10,
+            idle_timeout_secs: 60,
+            max_connections_per_device: 8,
             max_hashes_per_have: 1000,
         }
     }
@@ -74,6 +82,11 @@ impl Limits {
         Duration::from_secs(self.header_read_timeout_secs)
     }
 
+    #[must_use]
+    pub fn idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.idle_timeout_secs)
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         let checks = [
             ("max_photo_bytes", self.max_photo_bytes == 0),
@@ -82,6 +95,11 @@ impl Limits {
             (
                 "header_read_timeout_secs",
                 self.header_read_timeout_secs == 0,
+            ),
+            ("idle_timeout_secs", self.idle_timeout_secs == 0),
+            (
+                "max_connections_per_device",
+                self.max_connections_per_device == 0,
             ),
             ("max_hashes_per_have", self.max_hashes_per_have == 0),
         ];
@@ -186,6 +204,8 @@ mod tests {
         assert_eq!(cfg.limits.max_connections, 256);
         assert_eq!(cfg.limits.handshake_timeout_secs, 10);
         assert_eq!(cfg.limits.header_read_timeout_secs, 10);
+        assert_eq!(cfg.limits.idle_timeout_secs, 60);
+        assert_eq!(cfg.limits.max_connections_per_device, 8);
         assert_eq!(cfg.limits.max_hashes_per_have, 1000);
         assert_eq!(cfg.storage_root, std::path::PathBuf::from("/srv/burrow"));
     }
@@ -201,6 +221,8 @@ mod tests {
             max_connections = 2
             handshake_timeout_secs = 3
             header_read_timeout_secs = 4
+            idle_timeout_secs = 6
+            max_connections_per_device = 7
             max_hashes_per_have = 5
             "#
         );
@@ -211,6 +233,8 @@ mod tests {
         assert_eq!(cfg.limits.max_connections, 2);
         assert_eq!(cfg.limits.handshake_timeout_secs, 3);
         assert_eq!(cfg.limits.header_read_timeout_secs, 4);
+        assert_eq!(cfg.limits.idle_timeout_secs, 6);
+        assert_eq!(cfg.limits.max_connections_per_device, 7);
         assert_eq!(cfg.limits.max_hashes_per_have, 5);
     }
 
@@ -244,6 +268,8 @@ mod tests {
             "max_connections",
             "handshake_timeout_secs",
             "header_read_timeout_secs",
+            "idle_timeout_secs",
+            "max_connections_per_device",
             "max_hashes_per_have",
         ] {
             let err = Config::parse(&format!("{MINIMAL}\n[limits]\n{key} = 0\n")).unwrap_err();

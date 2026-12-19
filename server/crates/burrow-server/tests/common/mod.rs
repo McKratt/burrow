@@ -30,6 +30,18 @@ pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
+/// Write a secret file the way an admin must: readable by its owner only.
+pub fn write_private(path: &std::path::Path, content: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    file.write_all(content.as_bytes()).unwrap();
+}
+
 /// A certificate with its private key, as a device or the server would hold it.
 #[derive(Clone)]
 pub struct Identity {
@@ -181,7 +193,7 @@ impl Fixture {
         let path = |name: &str| -> PathBuf { dir.path().join(name) };
         std::fs::write(path("ca.pem"), &ca.cert_pem).unwrap();
         std::fs::write(path("server.pem"), &server.cert_pem).unwrap();
-        std::fs::write(path("server.key"), &server.key_pem).unwrap();
+        write_private(&path("server.key"), &server.key_pem);
 
         let registry = Registry::new(path("registry.sqlite"));
         registry.migrate().unwrap();
@@ -319,6 +331,8 @@ pub fn client_config(
 #[derive(Debug)]
 pub struct Response {
     pub status: u16,
+    /// The raw status line and headers, lower-cased.
+    pub head: String,
     pub body: String,
 }
 
@@ -408,6 +422,7 @@ impl Client {
         self.stream.read_exact(&mut body)?;
         Ok(Response {
             status,
+            head: head.to_ascii_lowercase(),
             body: String::from_utf8_lossy(&body).to_string(),
         })
     }

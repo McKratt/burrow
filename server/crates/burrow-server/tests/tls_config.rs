@@ -6,12 +6,16 @@ use burrow_server::{
     registry::Registry,
     tls::{RegistryVerifier, load_ca_cert, load_certs, load_private_key, server_config},
 };
+use std::sync::Arc;
+
 use common::{Fixture, FixtureOptions};
 use rustls::{
-    DigitallySignedStruct, SignatureScheme,
-    internal::msgs::codec::{Codec, Reader},
-    pki_types::{CertificateDer, UnixTime},
+    ClientConfig, ClientConnection, Connection, RootCertStore, ServerConfig, ServerConnection,
+    SignatureAlgorithm, SignatureScheme,
+    client::ResolvesClientCert,
+    pki_types::{CertificateDer, ServerName, UnixTime},
     server::danger::ClientCertVerifier,
+    sign::{CertifiedKey, Signer, SigningKey},
 };
 
 fn verifier(fixture: &Fixture) -> RegistryVerifier {
@@ -62,6 +66,36 @@ fn loaders_reject_missing_empty_and_malformed_files() {
         assert!(load_certs(path).is_err(), "{path:?}");
         assert!(load_ca_cert(path).is_err(), "{path:?}");
         assert!(load_private_key(path).is_err(), "{path:?}");
+    }
+}
+
+#[test]
+fn a_private_key_readable_by_group_or_others_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new(FixtureOptions::default());
+    let key = &fixture.config.server_key;
+    let body = std::fs::read_to_string(key)
+        .unwrap()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    for mode in [0o640, 0o604, 0o644, 0o660, 0o666] {
+        std::fs::set_permissions(key, std::fs::Permissions::from_mode(mode)).unwrap();
+        let err = load_private_key(key).unwrap_err().to_string();
+        assert!(err.contains("group or others"), "{mode:o}: {err}");
+        assert!(err.contains("chmod 600"), "{mode:o}: {err}");
+        assert!(!err.contains(&body), "key material must not leak: {err}");
+        assert!(
+            server_config(&fixture.config, fixture.registry.clone()).is_err(),
+            "{mode:o}: the server must not start with that key"
+        );
+    }
+    for mode in [0o600, 0o400] {
+        std::fs::set_permissions(key, std::fs::Permissions::from_mode(mode)).unwrap();
+        load_private_key(key).unwrap();
+        server_config(&fixture.config, fixture.registry.clone()).unwrap();
     }
 }
 
@@ -147,22 +181,148 @@ fn verifier_requires_client_authentication_and_delegates_its_settings() {
     assert!(schemes.contains(&SignatureScheme::ED25519));
 }
 
+/// A client key that signs correctly, or (when `corrupt`) with one flipped bit.
+#[derive(Debug)]
+struct ClientKey {
+    inner: Arc<dyn SigningKey>,
+    corrupt: bool,
+}
+
+#[derive(Debug)]
+struct ClientSigner {
+    inner: Box<dyn Signer>,
+    corrupt: bool,
+}
+
+impl SigningKey for ClientKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        self.inner.choose_scheme(offered).map(|inner| {
+            Box::new(ClientSigner {
+                inner,
+                corrupt: self.corrupt,
+            }) as Box<dyn Signer>
+        })
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        self.inner.algorithm()
+    }
+}
+
+impl Signer for ClientSigner {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        let mut signature = self.inner.sign(message)?;
+        if self.corrupt {
+            *signature.last_mut().unwrap() ^= 1;
+        }
+        Ok(signature)
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        self.inner.scheme()
+    }
+}
+
+#[derive(Debug)]
+struct FixedCert(Arc<CertifiedKey>);
+
+impl ResolvesClientCert for FixedCert {
+    fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.clone())
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// Run a TLS handshake between `fixture`'s alice and a server built from the real
+/// [`RegistryVerifier`], entirely in memory, speaking exactly `version`.
+/// Returns the first error either side hit.
+fn handshake(
+    fixture: &Fixture,
+    version: &'static rustls::SupportedProtocolVersion,
+    corrupt_signature: bool,
+) -> Result<(), rustls::Error> {
+    let provider = common::provider();
+    let server = ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[version])
+        .unwrap()
+        .with_client_cert_verifier(Arc::new(verifier(fixture)))
+        .with_single_cert(
+            load_certs(&fixture.config.server_cert).unwrap(),
+            load_private_key(&fixture.config.server_key).unwrap(),
+        )
+        .unwrap();
+    let key = provider
+        .key_provider
+        .load_private_key(fixture.alice.key_der())
+        .unwrap();
+    let certified = CertifiedKey::new(
+        vec![fixture.alice.cert.clone()],
+        Arc::new(ClientKey {
+            inner: key,
+            corrupt: corrupt_signature,
+        }),
+    );
+    let mut roots = RootCertStore::empty();
+    roots.add(fixture.ca.cert.clone()).unwrap();
+    let client = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[version])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_cert_resolver(Arc::new(FixedCert(Arc::new(certified))));
+
+    let mut client: Connection =
+        ClientConnection::new(Arc::new(client), ServerName::try_from("localhost").unwrap())
+            .unwrap()
+            .into();
+    let mut server: Connection = ServerConnection::new(Arc::new(server)).unwrap().into();
+    for _ in 0..16 {
+        pump(&mut client, &mut server)?;
+        pump(&mut server, &mut client)?;
+        if !client.is_handshaking() && !server.is_handshaking() {
+            assert_eq!(client.protocol_version(), Some(version.version));
+            return Ok(());
+        }
+    }
+    panic!("the handshake neither finished nor failed");
+}
+
+/// Move everything `from` wants to send into `to`.
+fn pump(from: &mut Connection, to: &mut Connection) -> Result<(), rustls::Error> {
+    let mut wire = Vec::new();
+    while from.wants_write() {
+        from.write_tls(&mut wire).unwrap();
+    }
+    let mut unread = wire.as_slice();
+    while !unread.is_empty() {
+        to.read_tls(&mut unread).unwrap();
+        to.process_new_packets()?;
+    }
+    Ok(())
+}
+
+const VERSIONS: [&rustls::SupportedProtocolVersion; 2] =
+    [&rustls::version::TLS12, &rustls::version::TLS13];
+
 #[test]
-fn verifier_delegates_signature_checks() {
+fn verifier_accepts_a_correct_signature_in_tls_1_2_and_1_3() {
     let fixture = Fixture::new(FixtureOptions::default());
-    let verifier = verifier(&fixture);
-    // Wire format: scheme 0x0403 (ecdsa_secp256r1_sha256), 16-bit length, 70 junk bytes.
-    let mut wire = vec![0x04, 0x03, 0x00, 70];
-    wire.extend([0u8; 70]);
-    let garbage = DigitallySignedStruct::read(&mut Reader::init(&wire)).unwrap();
-    assert!(
-        verifier
-            .verify_tls13_signature(b"message", &fixture.alice.cert, &garbage)
-            .is_err()
-    );
-    assert!(
-        verifier
-            .verify_tls12_signature(b"message", &fixture.alice.cert, &garbage)
-            .is_err()
-    );
+    for version in VERSIONS {
+        handshake(&fixture, version, false)
+            .unwrap_or_else(|err| panic!("{:?}: {err}", version.version));
+    }
+}
+
+#[test]
+fn verifier_rejects_a_corrupted_signature_in_tls_1_2_and_1_3() {
+    let fixture = Fixture::new(FixtureOptions::default());
+    for version in VERSIONS {
+        assert!(
+            handshake(&fixture, version, true).is_err(),
+            "{:?}: a corrupted client signature must fail the handshake",
+            version.version
+        );
+    }
 }
