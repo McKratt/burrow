@@ -20,7 +20,13 @@ Android is not being built now, but it must stay possible: design the server API
 
 Sources are hosted on GitHub and built with GitHub Actions (workflows live in `.github/workflows/`). CI is the reference build: local commands should match what the workflows run.
 
-Directory names, build tooling and commands are not decided yet.
+The build commands are the mise tasks described below. The directory layout (`server/`, `ios/`) is a working assumption until the first code lands.
+
+## Local builds with mise
+
+Tool versions and local build tasks are managed with [mise](https://mise.jdx.dev) in `mise.toml`. Always use mise tasks for building, linting and testing locally instead of calling `cargo` or `xcodebuild` directly. Run `mise tasks` to list them. Extra arguments are forwarded to the underlying command, so a single server test runs with `mise run server:test <test_name>`.
+
+The tasks assume the Rust server is in `server/` and the Swift app in `ios/`. If a tool a task needs is missing, do not install it yourself: tell the user so they can add it to `mise.toml`.
 
 ## Security and privacy (top priority)
 
@@ -52,7 +58,7 @@ If a requested change would conflict with any of these rules, stop and flag it t
 
 Once a stack and structure exist, add here only what cannot be discovered by reading a single file:
 
-- Build, lint, and test commands (including how to run a single test) for each component (Swift app, Rust server, later the Kotlin app), kept in line with the GitHub Actions workflows.
+- The Kotlin app's mise tasks, and a check that the GitHub Actions workflows run the same commands as the mise tasks.
 - How coverage is produced per component and sent to SonarQube, and the quality gate thresholds once defined.
 - The big-picture architecture, in particular the sync protocol between the iOS client and the server.
 - The mTLS lifecycle once decided: who acts as the certificate authority, how client certificates are enrolled, where private keys are stored on each platform, and how certificates are revoked or rotated.

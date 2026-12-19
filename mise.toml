@@ -1,0 +1,90 @@
+[tools]
+cargo-deny = "latest"
+rust = "latest"
+swift = "latest"
+swiftlint = "latest"
+
+# Layout assumed by the tasks below: the Rust server lives in `server/` (Cargo
+# workspace) and the Swift app in `ios/`. Change the `dir` of a task group if
+# the layout differs. Extra arguments are forwarded to the underlying command,
+# e.g. `mise run server:test my_test_name`.
+
+# ---------------------------------------------------------------- server (Rust)
+
+[tasks."server:build"]
+description = "Build the server"
+dir = "server"
+run = "cargo build --locked"
+
+[tasks."server:fmt"]
+description = "Check server formatting"
+dir = "server"
+run = "cargo fmt --all --check"
+
+[tasks."server:lint"]
+description = "Lint the server (clippy, warnings are errors)"
+dir = "server"
+run = "cargo clippy --locked --all-targets --all-features -- -D warnings"
+
+[tasks."server:test"]
+description = "Run server unit and integration tests (pass a name to run a single test)"
+dir = "server"
+run = "cargo test --locked"
+
+[tasks."server:coverage"]
+description = "Run server tests and write an LCOV report for SonarQube"
+dir = "server"
+run = "cargo llvm-cov --locked --all-features --lcov --output-path lcov.info"
+
+[tasks."server:audit"]
+description = "Check server dependencies for known vulnerabilities and license issues"
+dir = "server"
+run = "cargo deny check"
+
+# ------------------------------------------------------------------- app (Swift)
+
+[env]
+IOS_SCHEME = "Burrow"
+
+[tasks."ios:build"]
+description = "Build the iOS app for a generic device without code signing"
+dir = "ios"
+run = "xcodebuild build -scheme \"$IOS_SCHEME\" -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO"
+
+[tasks."ios:test"]
+description = "Run iOS unit and UI tests (set IOS_TEST_DESTINATION, e.g. 'platform=iOS Simulator,name=<device>')"
+dir = "ios"
+run = "xcodebuild test -scheme \"$IOS_SCHEME\" -destination \"${IOS_TEST_DESTINATION:?set IOS_TEST_DESTINATION}\" -enableCodeCoverage YES"
+
+[tasks."ios:lint"]
+description = "Lint Swift sources"
+dir = "ios"
+run = "swiftlint lint --strict"
+
+# ------------------------------------------------------------ quality and security
+
+[tasks."sonar:secrets"]
+description = "Scan the repository for hardcoded secrets with the SonarQube CLI"
+run = "sonar analyze secrets"
+
+[tasks."sonar:gate"]
+description = "Show the SonarQube quality gate status of the linked project"
+run = "sonar quality-gate"
+
+# ------------------------------------------------------------------- aggregates
+
+[tasks.build]
+description = "Build every component"
+depends = ["server:build", "ios:build"]
+
+[tasks.lint]
+description = "Format check and lint every component"
+depends = ["server:fmt", "server:lint", "ios:lint"]
+
+[tasks.test]
+description = "Run every test suite"
+depends = ["server:test", "ios:test"]
+
+[tasks.check]
+description = "Everything CI should enforce, run locally"
+depends = ["lint", "test", "server:audit", "sonar:secrets"]
