@@ -1,0 +1,70 @@
+# Secrets and credentials: never commit these
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.p8
+*.pfx
+*.jks
+*.keystore
+*.mobileprovision
+*.cer
+*.crt
+secrets/
+keystore.properties
+local.properties
+
+# Local data (user photos, contacts, server state)
+*.sqlite
+*.sqlite3
+*.db
+data/
+
+# Claude Code and tooling (local state)
+.claude/settings.local.json
+.remember/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# IDEs
+.idea/
+.vscode/
+*.iml
+*.swp
+*~
+
+# Rust (server)
+target/
+**/*.rs.bk
+# Cargo.lock is intentionally committed: the server is a binary
+
+# Swift / Xcode (iOS app)
+build/
+DerivedData/
+.build/
+.swiftpm/
+*.xcuserstate
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+# Package.resolved is intentionally committed to pin dependencies
+
+# Kotlin / Android (planned)
+.gradle/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.hprof
