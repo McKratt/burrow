@@ -6,8 +6,10 @@ pub mod config;
 mod device_slots;
 mod idle;
 pub mod logging;
+pub mod names;
 pub mod registry;
 pub mod server;
+pub mod share_marker;
 pub mod tls;
 
 /// Error type for start-up and command paths, where the message is all that matters.
