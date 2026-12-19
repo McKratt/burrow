@@ -1,11 +1,20 @@
 [tools]
 "aqua:taiki-e/cargo-llvm-cov" = "latest"
 cargo-deny = "latest"
+cmake = "latest"
 rust = { version = "latest", components = ["llvm-tools"] }
 swift = "latest"
 swiftformat = "latest"
 swiftlint = "latest"
 xcbeautify = "latest"
+
+# PlantUML native binaries (no Java needed) for the documentation diagrams.
+[tools."github:plantuml/plantuml"]
+version = "1.2026.10"
+
+[tools."github:plantuml/plantuml".platforms]
+macos-arm64 = { asset_pattern = "native-plantuml-macos-arm64-*.zip" }
+linux-x64 = { asset_pattern = "native-plantuml-linux-amd64-*.zip" }
 
 # Layout assumed by the tasks below: the Rust server lives in `server/` (Cargo
 # workspace) and the Swift app in `ios/`. Change the `dir` of a task group if
@@ -48,6 +57,8 @@ run = "cargo deny check"
 
 [env]
 IOS_SCHEME = "Burrow"
+# plantroute is built once from the mk-plantuml plugin into this cache directory.
+_.path = ["{{env.HOME}}/.cache/mk-plantuml/target/release"]
 
 [tasks."ios:build"]
 description = "Build the iOS app for a generic device without code signing"
