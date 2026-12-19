@@ -1,4 +1,5 @@
 [tools]
+"aqua:taiki-e/cargo-llvm-cov" = "latest"
 cargo-deny = "latest"
 rust = "latest"
 swift = "latest"
