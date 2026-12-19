@@ -52,12 +52,25 @@ IOS_SCHEME = "Burrow"
 [tasks."ios:build"]
 description = "Build the iOS app for a generic device without code signing"
 dir = "ios"
-run = "xcodebuild build -scheme \"$IOS_SCHEME\" -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+xcodebuild build -scheme "$IOS_SCHEME" -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO "$@" | xcbeautify
+"""
 
 [tasks."ios:test"]
 description = "Run iOS unit and UI tests (set IOS_TEST_DESTINATION, e.g. 'platform=iOS Simulator,name=<device>')"
 dir = "ios"
-run = "xcodebuild test -scheme \"$IOS_SCHEME\" -destination \"${IOS_TEST_DESTINATION:?set IOS_TEST_DESTINATION}\" -enableCodeCoverage YES"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+xcodebuild test -scheme "$IOS_SCHEME" -destination "${IOS_TEST_DESTINATION:?set IOS_TEST_DESTINATION}" -enableCodeCoverage YES "$@" | xcbeautify
+"""
+
+[tasks."ios:fmt"]
+description = "Check Swift formatting"
+dir = "ios"
+run = "swiftformat --lint ."
 
 [tasks."ios:lint"]
 description = "Lint Swift sources"
@@ -82,7 +95,7 @@ depends = ["server:build", "ios:build"]
 
 [tasks.lint]
 description = "Format check and lint every component"
-depends = ["server:fmt", "server:lint", "ios:lint"]
+depends = ["server:fmt", "server:lint", "ios:fmt", "ios:lint"]
 
 [tasks.test]
 description = "Run every test suite"
