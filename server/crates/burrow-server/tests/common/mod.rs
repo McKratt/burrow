@@ -1,0 +1,449 @@
+//! Test fixtures. Every certificate and key is generated here, at test time:
+//! nothing is committed, and every certificate gets an explicit random serial.
+#![allow(dead_code)] // each test binary uses a different subset
+
+use std::{
+    io::{self, Read, Write},
+    net::{IpAddr, SocketAddr, TcpStream},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+use burrow_pki::{fingerprint, random_serial};
+use burrow_server::{
+    config::{Config, Limits, LogLevel},
+    registry::{Registry, unix_now},
+    server::Server,
+};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, SanType, SerialNumber,
+};
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, StreamOwned,
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+};
+use tokio::{sync::oneshot, task::JoinHandle};
+
+pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// A certificate with its private key, as a device or the server would hold it.
+#[derive(Clone)]
+pub struct Identity {
+    pub cert: CertificateDer<'static>,
+    pub key: Vec<u8>,
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub fingerprint: String,
+}
+
+impl Identity {
+    pub fn key_der(&self) -> PrivateKeyDer<'static> {
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.clone()))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Validity {
+    Valid,
+    Expired,
+}
+
+pub struct Ca {
+    pub cert: CertificateDer<'static>,
+    pub cert_pem: String,
+    issuer: Issuer<'static, KeyPair>,
+}
+
+fn base_params(common_name: &str, validity: Validity) -> CertificateParams {
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, common_name);
+    params.serial_number = Some(SerialNumber::from_slice(&random_serial()));
+    let now = time::OffsetDateTime::now_utc();
+    match validity {
+        Validity::Valid => {
+            params.not_before = now - time::Duration::hours(1);
+            params.not_after = now + time::Duration::days(30);
+        }
+        Validity::Expired => {
+            params.not_before = now - time::Duration::days(30);
+            params.not_after = now - time::Duration::days(1);
+        }
+    }
+    params
+}
+
+impl Ca {
+    pub fn new(name: &str) -> Self {
+        let key = KeyPair::generate().unwrap();
+        let mut params = base_params(name, Validity::Valid);
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let cert = params.self_signed(&key).unwrap();
+        Self {
+            cert: cert.der().clone(),
+            cert_pem: cert.pem(),
+            issuer: Issuer::new(params, key),
+        }
+    }
+
+    fn leaf(
+        &self,
+        cn: &str,
+        validity: Validity,
+        eku: ExtendedKeyUsagePurpose,
+        sans: Vec<SanType>,
+    ) -> Identity {
+        let key = KeyPair::generate().unwrap();
+        let mut params = base_params(cn, validity);
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![eku];
+        params.subject_alt_names = sans;
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        Identity {
+            cert: cert.der().clone(),
+            key: key.serialize_der(),
+            cert_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+            fingerprint: fingerprint(cert.der()),
+        }
+    }
+
+    /// A server certificate (EKU `serverAuth`) valid for `localhost` and `127.0.0.1`.
+    pub fn server(&self) -> Identity {
+        self.leaf(
+            "burrow test server",
+            Validity::Valid,
+            ExtendedKeyUsagePurpose::ServerAuth,
+            vec![
+                SanType::DnsName("localhost".try_into().unwrap()),
+                SanType::IpAddress(IpAddr::from([127, 0, 0, 1])),
+            ],
+        )
+    }
+
+    /// A device certificate (EKU `clientAuth`).
+    pub fn client(&self, validity: Validity) -> Identity {
+        self.leaf(
+            "burrow test device",
+            validity,
+            ExtendedKeyUsagePurpose::ClientAuth,
+            Vec::new(),
+        )
+    }
+}
+
+/// Everything a server test needs: a running server plus one client per scenario.
+pub struct Fixture {
+    pub dir: tempfile::TempDir,
+    pub ca: Ca,
+    pub registry: Registry,
+    pub config: Config,
+    pub alice: Identity,
+    pub bob: Identity,
+    /// Valid certificate from the right CA that was never registered.
+    pub unregistered: Identity,
+    /// Registered in the registry, but signed by a different CA.
+    pub foreign: Identity,
+    /// Signed by a different CA and not registered: only the chain check can explain the alert.
+    pub foreign_unregistered: Identity,
+    /// Registered, but the certificate itself has expired.
+    pub expired: Identity,
+    /// Registered then revoked.
+    pub revoked: Identity,
+    /// Registered for a user who is then disabled.
+    pub disabled_user: Identity,
+    /// Valid certificate whose registry entry has expired.
+    pub expired_in_registry: Identity,
+    pub alice_id: i64,
+}
+
+#[derive(Default)]
+pub struct FixtureOptions {
+    pub limits: Limits,
+    /// Replace the server certificate (to test certificate purposes).
+    pub server_identity: Option<fn(&Ca) -> Identity>,
+}
+
+impl Fixture {
+    pub fn new(options: FixtureOptions) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Ca::new("burrow test ca");
+        let other_ca = Ca::new("some other ca");
+        let server = options
+            .server_identity
+            .map_or_else(|| ca.server(), |make| make(&ca));
+        let path = |name: &str| -> PathBuf { dir.path().join(name) };
+        std::fs::write(path("ca.pem"), &ca.cert_pem).unwrap();
+        std::fs::write(path("server.pem"), &server.cert_pem).unwrap();
+        std::fs::write(path("server.key"), &server.key_pem).unwrap();
+
+        let registry = Registry::new(path("registry.sqlite"));
+        registry.migrate().unwrap();
+        let now = unix_now();
+        let alice_id = registry.insert_user("alice", "/srv/alice").unwrap();
+        let bob_id = registry.insert_user("bob", "/srv/bob").unwrap();
+        let carol_id = registry.insert_user("carol", "/srv/carol").unwrap();
+        let register = |identity: &Identity, user: i64, expires_at: i64| {
+            registry
+                .insert_device(&identity.fingerprint, user, "test device", now, expires_at)
+                .unwrap();
+        };
+        let week = now + 7 * 24 * 3600;
+
+        let alice = ca.client(Validity::Valid);
+        register(&alice, alice_id, week);
+        let bob = ca.client(Validity::Valid);
+        register(&bob, bob_id, week);
+        let foreign = other_ca.client(Validity::Valid);
+        register(&foreign, alice_id, week);
+        let foreign_unregistered = other_ca.client(Validity::Valid);
+        let expired = ca.client(Validity::Expired);
+        register(&expired, alice_id, week);
+        let revoked = ca.client(Validity::Valid);
+        register(&revoked, alice_id, week);
+        registry.revoke_device(&revoked.fingerprint, now).unwrap();
+        let disabled_user = ca.client(Validity::Valid);
+        register(&disabled_user, carol_id, week);
+        registry.disable_user(carol_id, now).unwrap();
+        let expired_in_registry = ca.client(Validity::Valid);
+        register(&expired_in_registry, alice_id, now - 10);
+        let unregistered = ca.client(Validity::Valid);
+
+        let config = Config {
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            server_cert: path("server.pem"),
+            server_key: path("server.key"),
+            ca_cert: path("ca.pem"),
+            database: path("registry.sqlite"),
+            storage_root: path("storage"),
+            log_level: LogLevel::Info,
+            limits: options.limits,
+        };
+        Self {
+            dir,
+            ca,
+            registry,
+            config,
+            alice,
+            bob,
+            unregistered,
+            foreign,
+            foreign_unregistered,
+            expired,
+            revoked,
+            disabled_user,
+            expired_in_registry,
+            alice_id,
+        }
+    }
+
+    pub async fn start(&self) -> RunningServer {
+        let server = Server::bind(&self.config).await.expect("server starts");
+        let addr = server.local_addr();
+        let (shutdown, stop) = oneshot::channel::<()>();
+        let task = tokio::spawn(server.run(async move {
+            let _ = stop.await;
+        }));
+        RunningServer {
+            addr,
+            shutdown: Some(shutdown),
+            task,
+        }
+    }
+
+    /// Write the fixture's configuration as a TOML file listening on `listen`, as an admin would.
+    pub fn write_config_file(&self, listen: SocketAddr) -> PathBuf {
+        let c = &self.config;
+        let text = format!(
+            "listen = \"{listen}\"\nserver_cert = {:?}\nserver_key = {:?}\nca_cert = {:?}\ndatabase = {:?}\nstorage_root = {:?}\nlog_level = \"info\"\n",
+            c.server_cert, c.server_key, c.ca_cert, c.database, c.storage_root
+        );
+        let path = self.dir.path().join("burrow.toml");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// A client configuration that trusts this fixture's CA, TLS 1.3 only.
+    pub fn client_config(&self, identity: Option<&Identity>) -> ClientConfig {
+        client_config(&self.ca.cert, identity, &[&rustls::version::TLS13])
+    }
+}
+
+pub struct RunningServer {
+    pub addr: SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    pub task: JoinHandle<()>,
+}
+
+impl RunningServer {
+    pub fn stop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub fn client_config(
+    trusted_ca: &CertificateDer<'static>,
+    identity: Option<&Identity>,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> ClientConfig {
+    let mut roots = RootCertStore::empty();
+    roots.add(trusted_ca.clone()).unwrap();
+    let builder = ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots);
+    let mut config = match identity {
+        Some(id) => builder
+            .with_client_auth_cert(vec![id.cert.clone()], id.key_der())
+            .unwrap(),
+        None => builder.with_no_client_auth(),
+    };
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
+#[derive(Debug)]
+pub struct Response {
+    pub status: u16,
+    pub body: String,
+}
+
+/// A blocking TLS client. Blocking keeps the semantics of a real peer simple:
+/// TLS 1.3 clients finish their handshake before the server has judged their
+/// certificate, so rejections only show up on the first read.
+pub struct Client {
+    stream: StreamOwned<ClientConnection, TcpStream>,
+}
+
+impl Client {
+    pub fn open(addr: SocketAddr, config: ClientConfig) -> Self {
+        let tcp = TcpStream::connect(addr).expect("tcp connect");
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let conn =
+            ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
+                .unwrap();
+        Self {
+            stream: StreamOwned::new(conn, tcp),
+        }
+    }
+
+    /// Finish the TLS handshake (as the client sees it).
+    pub fn handshake(&mut self) -> io::Result<()> {
+        let (conn, tcp) = (&mut self.stream.conn, &mut self.stream.sock);
+        while conn.is_handshaking() {
+            conn.complete_io(tcp)?;
+        }
+        Ok(())
+    }
+
+    pub fn handshake_kind(&self) -> Option<rustls::HandshakeKind> {
+        self.stream.conn.handshake_kind()
+    }
+
+    pub fn alpn(&self) -> Option<Vec<u8>> {
+        self.stream.conn.alpn_protocol().map(<[u8]>::to_vec)
+    }
+
+    /// Send a keep-alive `GET` and read one response, or fail at the TLS or socket level.
+    pub fn get(&mut self, path: &str) -> io::Result<Response> {
+        self.request("GET", path)
+    }
+
+    pub fn request(&mut self, method: &str, path: &str) -> io::Result<Response> {
+        write!(
+            self.stream,
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+        )?;
+        self.stream.flush()?;
+        self.read_response()
+    }
+
+    pub fn send_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.stream.write_all(bytes)?;
+        self.stream.flush()
+    }
+
+    pub fn read_response(&mut self) -> io::Result<Response> {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if self.stream.read(&mut byte)? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "closed before response headers",
+                ));
+            }
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).to_string();
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .expect("status line");
+        let length = head
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let mut body = vec![0u8; length];
+        self.stream.read_exact(&mut body)?;
+        Ok(Response {
+            status,
+            body: String::from_utf8_lossy(&body).to_string(),
+        })
+    }
+
+    /// Read until the connection ends; returns what came back (headers included).
+    pub fn read_to_end(&mut self) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.stream.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    /// For clients that must be refused: complete the client side of the handshake, then
+    /// wait for the server's verdict without sending any request. Panics if the server
+    /// accepts the connection; returns the TLS-level error otherwise.
+    pub fn expect_tls_rejection(mut self) -> String {
+        if let Err(err) = self.handshake() {
+            return err.to_string();
+        }
+        let mut byte = [0u8; 1];
+        match self.stream.read(&mut byte) {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                panic!("server accepted the client: no TLS error within the timeout")
+            }
+            Err(err) => err.to_string(),
+            Ok(0) => panic!("connection closed without any TLS alert"),
+            Ok(_) => panic!("server sent application data to a client that must be rejected"),
+        }
+    }
+}
+
+/// Run blocking client code without stalling the async runtime that hosts the server.
+pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.expect("client task")
+}

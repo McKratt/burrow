@@ -1,0 +1,513 @@
+//! SQLite registry of users and devices: the only source of identity.
+//!
+//! A caller is identified by the SHA-256 fingerprint of its client certificate;
+//! the registry maps that fingerprint to a device and the device to exactly one
+//! user. Lookups open a fresh read-only connection, so no lock is shared with
+//! the async runtime and every failure is a plain error the caller must treat
+//! as a rejection.
+
+use std::{
+    fmt, fs, io,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite_migration::{M, Migrations};
+
+/// Longest a handshake-time lookup may wait for a busy database. The lookup
+/// blocks a runtime worker, so this stays small; a timeout is a rejection.
+const READ_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Schema history. Timestamps are Unix seconds. Slot 2 is reserved for the
+/// `photos` table that the photo storage change adds; never reorder or edit a
+/// released migration.
+fn migrations() -> Migrations<'static> {
+    Migrations::new(vec![
+        M::up(
+            "CREATE TABLE users (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                share_path TEXT NOT NULL,
+                disabled_at INTEGER
+            ) STRICT;
+            CREATE TABLE devices (
+                fingerprint TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id),
+                label TEXT NOT NULL,
+                issued_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revoked_at INTEGER
+            ) STRICT;
+            CREATE INDEX devices_by_user ON devices(user_id);",
+        ),
+        // Migration 2 (photo storage): CREATE TABLE photos(user_id, sha256, ...).
+    ])
+}
+
+#[derive(Debug)]
+pub enum RegistryError {
+    Io(io::Error),
+    Sqlite(rusqlite::Error),
+    Migration(rusqlite_migration::Error),
+}
+
+impl fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "registry file error: {err}"),
+            Self::Sqlite(err) => write!(f, "registry database error: {err}"),
+            Self::Migration(err) => write!(f, "registry migration error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+impl From<io::Error> for RegistryError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<rusqlite::Error> for RegistryError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sqlite(err)
+    }
+}
+
+/// The verified caller: user and device, resolved from the registry.
+///
+/// There is no public constructor and no `Default`/`Deserialize`: the only way
+/// to obtain one is [`Registry::lookup_device`], so no header, parameter or
+/// handler can forge an identity.
+#[derive(Clone)]
+pub struct AuthenticatedUser {
+    user_id: i64,
+    user_name: String,
+    device_fingerprint: String,
+}
+
+impl AuthenticatedUser {
+    #[must_use]
+    pub fn user_id(&self) -> i64 {
+        self.user_id
+    }
+
+    #[must_use]
+    pub fn user_name(&self) -> &str {
+        &self.user_name
+    }
+
+    #[must_use]
+    pub fn device_fingerprint(&self) -> &str {
+        &self.device_fingerprint
+    }
+}
+
+impl fmt::Debug for AuthenticatedUser {
+    /// Deliberately opaque: user names and fingerprints must not reach logs.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AuthenticatedUser(..)")
+    }
+}
+
+/// Seconds since the Unix epoch.
+///
+/// # Panics
+///
+/// Panics if the system clock is before 1970 (a misconfigured host).
+#[must_use]
+pub fn unix_now() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is before 1970")
+        .as_secs();
+    i64::try_from(secs).expect("timestamp fits in i64")
+}
+
+/// Handle on the registry file. Cheap to clone: it only holds the path.
+#[derive(Debug, Clone)]
+pub struct Registry {
+    path: PathBuf,
+}
+
+impl Registry {
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// Create the file if needed (mode 0600), switch it to WAL and apply migrations.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be created or migrated.
+    pub fn migrate(&self) -> Result<(), RegistryError> {
+        // Create the file private from the start: SQLite gives the -wal and -shm
+        // files the mode of the main database file.
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&self.path)?;
+        let mut conn = self.writer()?;
+        conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?;
+        migrations()
+            .to_latest(&mut conn)
+            .map_err(RegistryError::Migration)?;
+        fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+
+    fn writer(&self) -> Result<Connection, RegistryError> {
+        let conn = Connection::open(&self.path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        Ok(conn)
+    }
+
+    /// Resolve a certificate fingerprint to its user, if and only if the device
+    /// is currently allowed: known, not revoked, not expired at `now`, and its
+    /// user not disabled. `Ok(None)` means denied; `Err` means the registry
+    /// could not answer, which callers must also treat as denied.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database is missing, locked, malformed or unreadable.
+    pub fn lookup_device(
+        &self,
+        fingerprint: &str,
+        now: i64,
+    ) -> Result<Option<AuthenticatedUser>, rusqlite::Error> {
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(READ_BUSY_TIMEOUT)?;
+        // Every column is read as its exact type and the policy is applied in
+        // Rust, so a malformed value is an error, never an accidental "allowed".
+        let row = conn
+            .query_row(
+                "SELECT u.id, u.name, d.expires_at, d.revoked_at, u.disabled_at
+                 FROM devices d JOIN users u ON u.id = d.user_id WHERE d.fingerprint = ?1",
+                params![fingerprint],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.and_then(
+            |(user_id, user_name, expires_at, revoked_at, disabled_at)| {
+                (revoked_at.is_none() && disabled_at.is_none() && expires_at > now).then(|| {
+                    AuthenticatedUser {
+                        user_id,
+                        user_name,
+                        device_fingerprint: fingerprint.to_owned(),
+                    }
+                })
+            },
+        ))
+    }
+
+    /// Insert a user and return its id. Used by tests now and by the user commands later.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a duplicate name or a database error.
+    pub fn insert_user(&self, name: &str, share_path: &str) -> Result<i64, RegistryError> {
+        let conn = self.writer()?;
+        conn.execute(
+            "INSERT INTO users(name, share_path) VALUES (?1, ?2)",
+            params![name, share_path],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Register a device certificate for a user.
+    ///
+    /// # Errors
+    ///
+    /// Fails on an unknown user, a duplicate fingerprint or a database error.
+    pub fn insert_device(
+        &self,
+        fingerprint: &str,
+        user_id: i64,
+        label: &str,
+        issued_at: i64,
+        expires_at: i64,
+    ) -> Result<(), RegistryError> {
+        self.writer()?.execute(
+            "INSERT INTO devices(fingerprint, user_id, label, issued_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![fingerprint, user_id, label, issued_at, expires_at],
+        )?;
+        Ok(())
+    }
+
+    /// Revoke a device; takes effect on the next handshake and the next request.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub fn revoke_device(&self, fingerprint: &str, at: i64) -> Result<(), RegistryError> {
+        self.writer()?.execute(
+            "UPDATE devices SET revoked_at = ?2 WHERE fingerprint = ?1 AND revoked_at IS NULL",
+            params![fingerprint, at],
+        )?;
+        Ok(())
+    }
+
+    /// Disable a user, which disables all of its devices at once.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub fn disable_user(&self, user_id: i64, at: i64) -> Result<(), RegistryError> {
+        self.writer()?.execute(
+            "UPDATE users SET disabled_at = ?2 WHERE id = ?1 AND disabled_at IS NULL",
+            params![user_id, at],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const NOW: i64 = 1_000_000;
+
+    fn fresh() -> (tempfile::TempDir, Registry) {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().join("registry.sqlite"));
+        registry.migrate().unwrap();
+        (dir, registry)
+    }
+
+    fn with_device(registry: &Registry, fingerprint: &str) -> i64 {
+        let user = registry.insert_user("alice", "/srv/alice").unwrap();
+        registry
+            .insert_device(fingerprint, user, "phone", NOW - 10, NOW + 100)
+            .unwrap();
+        user
+    }
+
+    #[test]
+    fn migration_creates_schema_in_wal_mode_with_private_file() {
+        let (dir, registry) = fresh();
+        let conn = rusqlite::Connection::open(&registry.path).unwrap();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(tables, ["devices", "users"]);
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        let perms = std::fs::metadata(dir.path().join("registry.sqlite"))
+            .unwrap()
+            .permissions();
+        assert_eq!(perms.mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn wal_side_files_are_private_too() {
+        let (dir, registry) = fresh();
+        let open = rusqlite::Connection::open(&registry.path).unwrap();
+        open.execute("INSERT INTO users(name, share_path) VALUES ('x', '/x')", [])
+            .unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let side = dir.path().join(format!("registry.sqlite{suffix}"));
+            let mode = std::fs::metadata(&side).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "{suffix} must not be group or world accessible"
+            );
+        }
+    }
+
+    #[test]
+    fn migrating_twice_is_harmless() {
+        let (_dir, registry) = fresh();
+        registry.migrate().unwrap();
+    }
+
+    #[test]
+    fn migrating_an_unwritable_location_fails() {
+        let registry = Registry::new("/nonexistent-dir/registry.sqlite".into());
+        assert!(registry.migrate().is_err());
+    }
+
+    #[test]
+    fn active_device_resolves_to_its_user() {
+        let (_dir, registry) = fresh();
+        let user = with_device(&registry, "aa11");
+        let who = registry
+            .lookup_device("aa11", NOW)
+            .unwrap()
+            .expect("active device");
+        assert_eq!(who.user_id(), user);
+        assert_eq!(who.user_name(), "alice");
+        assert_eq!(who.device_fingerprint(), "aa11");
+    }
+
+    #[test]
+    fn unknown_fingerprint_is_denied() {
+        let (_dir, registry) = fresh();
+        with_device(&registry, "aa11");
+        assert!(registry.lookup_device("bb22", NOW).unwrap().is_none());
+    }
+
+    #[test]
+    fn revoked_device_is_denied() {
+        let (_dir, registry) = fresh();
+        with_device(&registry, "aa11");
+        registry.revoke_device("aa11", NOW).unwrap();
+        assert!(registry.lookup_device("aa11", NOW).unwrap().is_none());
+    }
+
+    #[test]
+    fn device_of_disabled_user_is_denied() {
+        let (_dir, registry) = fresh();
+        let user = with_device(&registry, "aa11");
+        registry.disable_user(user, NOW).unwrap();
+        assert!(registry.lookup_device("aa11", NOW).unwrap().is_none());
+    }
+
+    #[test]
+    fn device_expired_in_registry_is_denied_at_the_expiry_second() {
+        let (_dir, registry) = fresh();
+        with_device(&registry, "aa11");
+        assert!(registry.lookup_device("aa11", NOW + 99).unwrap().is_some());
+        assert!(registry.lookup_device("aa11", NOW + 100).unwrap().is_none());
+        assert!(registry.lookup_device("aa11", NOW + 101).unwrap().is_none());
+    }
+
+    #[test]
+    fn missing_database_is_an_error_and_is_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().join("registry.sqlite"));
+        assert!(registry.lookup_device("aa11", NOW).is_err());
+        assert!(!dir.path().join("registry.sqlite").exists());
+    }
+
+    #[test]
+    fn garbage_database_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.sqlite");
+        std::fs::write(&path, vec![0x42u8; 4096]).unwrap();
+        assert!(Registry::new(path).lookup_device("aa11", NOW).is_err());
+    }
+
+    #[test]
+    fn database_without_schema_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.sqlite");
+        rusqlite::Connection::open(&path).unwrap();
+        assert!(Registry::new(path).lookup_device("aa11", NOW).is_err());
+    }
+
+    #[test]
+    fn malformed_row_is_an_error() {
+        // STRICT tables refuse such rows, so build a hand-edited, untyped schema.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.sqlite");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, share_path TEXT, disabled_at INTEGER);
+             CREATE TABLE devices (fingerprint TEXT, user_id INTEGER, label TEXT, issued_at INTEGER, expires_at, revoked_at INTEGER);
+             INSERT INTO users(id, name, share_path) VALUES (1, 'alice', '/x');
+             INSERT INTO devices VALUES ('aa11', 1, 'phone', 0, 'garbage', NULL);",
+        )
+        .unwrap();
+        assert!(Registry::new(path).lookup_device("aa11", NOW).is_err());
+    }
+
+    #[test]
+    fn locked_database_is_an_error_not_a_hang() {
+        let (_dir, registry) = fresh();
+        with_device(&registry, "aa11");
+        let blocker = rusqlite::Connection::open(&registry.path).unwrap();
+        blocker.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN IMMEDIATE; INSERT INTO users(name, share_path) VALUES ('x','/x');").unwrap();
+        let started = std::time::Instant::now();
+        assert!(registry.lookup_device("aa11", NOW).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        drop(blocker);
+        assert!(registry.lookup_device("aa11", NOW).unwrap().is_some());
+    }
+
+    #[test]
+    fn device_needs_an_existing_user() {
+        let (_dir, registry) = fresh();
+        assert!(registry.insert_device("aa11", 99, "phone", 0, 10).is_err());
+    }
+
+    #[test]
+    fn user_names_are_unique() {
+        let (_dir, registry) = fresh();
+        registry.insert_user("alice", "/srv/a").unwrap();
+        assert!(registry.insert_user("alice", "/srv/b").is_err());
+    }
+
+    #[test]
+    fn identity_debug_output_hides_personal_data() {
+        let (_dir, registry) = fresh();
+        with_device(&registry, "aa11");
+        let who = registry.lookup_device("aa11", NOW).unwrap().unwrap();
+        let shown = format!("{who:?}");
+        assert!(
+            !shown.contains("alice") && !shown.contains("aa11"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn errors_describe_their_cause() {
+        let io = RegistryError::from(io::Error::other("disk on fire")).to_string();
+        assert!(
+            io.contains("file error") && io.contains("disk on fire"),
+            "{io}"
+        );
+
+        let (_dir, registry) = fresh();
+        let sqlite = registry
+            .insert_user("alice", "/a")
+            .and_then(|_| registry.insert_user("alice", "/b"))
+            .unwrap_err();
+        assert!(sqlite.to_string().contains("database error"), "{sqlite}");
+    }
+
+    #[test]
+    fn a_database_from_a_newer_server_is_refused() {
+        let (_dir, registry) = fresh();
+        rusqlite::Connection::open(&registry.path)
+            .unwrap()
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
+        let err = registry.migrate().unwrap_err();
+        assert!(matches!(err, RegistryError::Migration(_)), "{err}");
+        assert!(err.to_string().contains("migration error"), "{err}");
+    }
+
+    #[test]
+    fn unix_now_is_after_2024() {
+        assert!(unix_now() > 1_700_000_000);
+    }
+}
