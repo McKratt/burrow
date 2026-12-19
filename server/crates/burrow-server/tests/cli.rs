@@ -119,9 +119,14 @@ fn wait_for(addr: SocketAddr) {
     }
 }
 
-fn stop(mut child: std::process::Child) {
-    child.kill().unwrap();
-    child.wait().unwrap();
+/// A child process that is killed when dropped, so a failing test never leaves a server behind.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// Rewrite the environment's config so the server listens on `addr`.
@@ -148,8 +153,25 @@ fn serve_refuses_to_start_without_a_registry_and_does_not_create_one() {
         "--out",
         "{pki}",
     ]);
-    let (code, stderr) = run(&["serve", "--config", env.config_path.to_str().unwrap()]);
-    assert_eq!(code, Some(1), "{stderr}");
+    let mut child = Child(
+        Command::new(BIN)
+            .args(["serve", "--config", env.config_path.to_str().unwrap()])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    // If the server wrongly started it would run for ever: give up after a few seconds.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "serve did not refuse to start");
+        sleep(Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(child.0.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+    assert_eq!(status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("init"), "{stderr}");
     assert!(!env.registry_path.exists());
 }
@@ -184,11 +206,13 @@ fn serve_never_reads_the_ca_private_key() {
         |path: &Path| std::fs::remove_file(path).unwrap(),
     ] {
         hide(&ca_key);
-        let child = Command::new(BIN)
-            .args(["serve", "--config", env.config_path.to_str().unwrap()])
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let _child = Child(
+            Command::new(BIN)
+                .args(["serve", "--config", env.config_path.to_str().unwrap()])
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         wait_for(addr);
         let config = common::client_config(
             &env.ca_cert_der(),
@@ -197,7 +221,6 @@ fn serve_never_reads_the_ca_private_key() {
         );
         let response = Client::open(addr, config).get("/v1/whoami").unwrap();
         assert_eq!(response.status, 200);
-        stop(child);
     }
 }
 

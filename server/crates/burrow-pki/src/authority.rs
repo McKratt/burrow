@@ -209,6 +209,7 @@ impl Authority {
         let key = new_key()?;
         let mut params = base_params("Burrow server", now(), SERVER_VALIDITY_DAYS);
         params.is_ca = IsCa::ExplicitNoCa;
+        params.use_authority_key_identifier_extension = true;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.subject_alt_names = sans;
@@ -234,6 +235,7 @@ impl Authority {
         let now = now();
         let mut params = base_params(&label, now, CLIENT_VALIDITY_DAYS);
         params.is_ca = IsCa::ExplicitNoCa;
+        params.use_authority_key_identifier_extension = true;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let cert = params.signed_by(&csr.public_key, &self.issuer)?;
@@ -354,10 +356,11 @@ mod tests {
         PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_ED25519, PublicKeyData, SanType,
     };
     use x509_parser::{
+        extensions::ParsedExtension,
         oid_registry::{
-            OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_X509_EXT_BASIC_CONSTRAINTS,
-            OID_X509_EXT_EXTENDED_KEY_USAGE, OID_X509_EXT_KEY_USAGE,
-            OID_X509_EXT_SUBJECT_KEY_IDENTIFIER,
+            OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER,
+            OID_X509_EXT_BASIC_CONSTRAINTS, OID_X509_EXT_EXTENDED_KEY_USAGE,
+            OID_X509_EXT_KEY_USAGE, OID_X509_EXT_SUBJECT_KEY_IDENTIFIER,
         },
         prelude::*,
         x509::SubjectPublicKeyInfo,
@@ -484,6 +487,7 @@ mod tests {
             OID_X509_EXT_BASIC_CONSTRAINTS,
             OID_X509_EXT_KEY_USAGE,
             OID_X509_EXT_EXTENDED_KEY_USAGE,
+            OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER,
             OID_X509_EXT_SUBJECT_KEY_IDENTIFIER,
         ]
         .iter()
@@ -517,6 +521,24 @@ mod tests {
         let ca_der = der_of(authority.cert_pem());
         let (_, ca) = X509Certificate::from_der(&ca_der).unwrap();
         leaf.verify_signature(Some(ca.public_key())).unwrap();
+        // The authority key identifier points at the CA's own key identifier.
+        let ca_ski = ca
+            .get_extension_unique(&OID_X509_EXT_SUBJECT_KEY_IDENTIFIER)
+            .unwrap()
+            .unwrap();
+        let leaf_aki = leaf
+            .get_extension_unique(&OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER)
+            .unwrap()
+            .unwrap();
+        match (ca_ski.parsed_extension(), leaf_aki.parsed_extension()) {
+            (
+                ParsedExtension::SubjectKeyIdentifier(ski),
+                ParsedExtension::AuthorityKeyIdentifier(aki),
+            ) => {
+                assert_eq!(aki.key_identifier.as_ref().map(|k| k.0), Some(ski.0));
+            }
+            other => panic!("unexpected extensions {other:?}"),
+        }
         assert_eq!(
             crate::fingerprint(&issued.cert_der),
             crate::fingerprint(&der_of(&issued.cert_pem))
@@ -668,6 +690,11 @@ mod tests {
         let eku = cert.extended_key_usage().unwrap().unwrap().value;
         assert!(eku.server_auth && !eku.client_auth && !eku.any);
         assert!(!cert.basic_constraints().unwrap().unwrap().value.ca);
+        assert!(
+            cert.get_extension_unique(&OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER)
+                .unwrap()
+                .is_some()
+        );
         assert!(cert.key_usage().unwrap().unwrap().value.digital_signature());
         assert_eq!(cert.tbs_certificate.raw_serial().len(), 16);
         let san = cert.subject_alternative_name().unwrap().unwrap().value;

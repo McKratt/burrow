@@ -979,3 +979,27 @@ fn an_oversized_request_file_is_refused_without_being_parsed() {
         .unwrap_err();
     assert!(err.contains("too large"), "{err}");
 }
+
+#[test]
+fn a_commit_that_fails_after_the_marker_was_written_removes_the_marker() {
+    let env = ready();
+    let share = env.storage_root.join("alice");
+    fs::create_dir(&share).unwrap();
+    // A deferred foreign key violation makes the final COMMIT fail, after the marker is written.
+    rusqlite::Connection::open(&env.registry_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE t(x INTEGER REFERENCES users(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER tr AFTER INSERT ON users BEGIN INSERT INTO t VALUES (999999); END;",
+        )
+        .unwrap();
+    let err = env
+        .run(&["users", "add", "--config", "{config}", "--name", "alice"])
+        .unwrap_err();
+    assert!(err.contains("FOREIGN KEY"), "{err}");
+    assert!(registry_of(&env).list_users().unwrap().is_empty());
+    assert!(
+        !share.join(MARKER_FILE_NAME).exists(),
+        "the marker must not outlive the failed user"
+    );
+}
