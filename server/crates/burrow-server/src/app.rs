@@ -20,7 +20,11 @@ use axum::{
 use serde::Serialize;
 use tokio::sync::Notify;
 
-use crate::registry::{AuthenticatedUser, Registry, unix_now};
+use crate::{
+    photo_api,
+    photos::Photos,
+    registry::{AuthenticatedUser, Registry, unix_now},
+};
 
 /// Fingerprint of the client certificate the TLS handshake verified for this connection.
 #[derive(Clone)]
@@ -31,13 +35,15 @@ pub(crate) struct DeviceFingerprint(pub(crate) String);
 pub(crate) struct CloseConnection(pub(crate) Arc<Notify>);
 
 /// The routes alone: private, so none can be served without the registry layer.
-fn routes() -> Router {
-    Router::new().route("/v1/whoami", get(whoami))
+fn routes(photos: Arc<Photos>) -> Router {
+    Router::new()
+        .route("/v1/whoami", get(whoami))
+        .merge(photo_api::routes(photos))
 }
 
 /// Build the application. Every route, and the fallback, sits behind the registry layer.
-pub fn router(registry: Registry) -> Router {
-    routes().layer(middleware::from_fn_with_state(
+pub fn router(registry: Registry, photos: Arc<Photos>) -> Router {
+    routes(photos).layer(middleware::from_fn_with_state(
         registry,
         require_registered_device,
     ))
@@ -144,6 +150,11 @@ mod tests {
         }
     }
 
+    fn app(env: &Env) -> Router {
+        let photos = Photos::new(env.registry.clone(), &crate::config::Limits::default());
+        router(env.registry.clone(), Arc::new(photos))
+    }
+
     async fn call(
         env: &Env,
         fingerprint: Option<&str>,
@@ -162,7 +173,7 @@ mod tests {
                 value.parse().unwrap(),
             );
         }
-        let response = router(env.registry.clone()).oneshot(request).await.unwrap();
+        let response = app(env).oneshot(request).await.unwrap();
         let status = response.status().as_u16();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8_lossy(&body).into_owned())
@@ -219,7 +230,7 @@ mod tests {
     }
 
     async fn send(env: &Env, request: Request<Body>) -> axum::response::Response {
-        router(env.registry.clone()).oneshot(request).await.unwrap()
+        app(env).oneshot(request).await.unwrap()
     }
 
     fn request_from(method: &str, uri: &str, fingerprint: &str) -> Request<Body> {
@@ -249,6 +260,16 @@ mod tests {
             ("GET", "/no/such/path"),
             ("OPTIONS", "/no/such/path"),
             ("DELETE", "/"),
+            (
+                "PUT",
+                "/v1/photos/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            (
+                "HEAD",
+                "/v1/photos/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            ("POST", "/v1/photos/have"),
+            ("PUT", "/v1/photos/have"),
         ];
         for (method, uri) in probes {
             for refused in ["rv11", "zz99"] {
@@ -268,7 +289,8 @@ mod tests {
     #[tokio::test]
     async fn the_routes_alone_never_provide_an_identity() {
         // `router()` is the only public way to reach `routes()`, and it adds the layer.
-        let response = routes()
+        let photos = Photos::new(env().registry, &crate::config::Limits::default());
+        let response = routes(Arc::new(photos))
             .oneshot(Request::get("/v1/whoami").body(Body::empty()).unwrap())
             .await
             .unwrap();

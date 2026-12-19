@@ -215,6 +215,7 @@ dependencies = [
 name = "burrow-server"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "burrow-pki",
  "clap",
@@ -222,6 +223,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "pem 3.0.6",
+ "percent-encoding",
  "rcgen",
  "rusqlite",
  "rusqlite_migration",

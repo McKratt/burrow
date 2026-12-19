@@ -21,6 +21,7 @@ use crate::{
     config::Config,
     device_slots::DeviceSlots,
     idle::IdleTimeout,
+    photos::Photos,
     registry::Registry,
     tls::server_config,
 };
@@ -57,11 +58,14 @@ impl Server {
         registry.require_existing()?;
         registry.migrate()?;
         let tls = server_config(config, registry.clone())?;
+        let photos = Arc::new(Photos::new(registry.clone(), &config.limits));
+        // Before the first connection: nothing is uploading yet, so every temporary file is stale.
+        photos.sweep_all().await;
         let listener = TcpListener::bind(config.listen).await?;
         Ok(Self {
             listener,
             acceptor: TlsAcceptor::from(tls),
-            router: router(registry),
+            router: router(registry, photos),
             max_connections: config.limits.max_connections,
             handshake_timeout: config.limits.handshake_timeout(),
             header_read_timeout: config.limits.header_read_timeout(),

@@ -20,14 +20,14 @@ use rusqlite_migration::{M, Migrations};
 /// blocks a runtime worker, so this stays small; a timeout is a rejection.
 const READ_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 
-/// Schema history. Timestamps are Unix seconds. Slot 2 is reserved for the
-/// `photos` table that the photo storage change adds; never reorder or edit a
-/// released migration.
+/// Schema history. Timestamps are Unix seconds. Never reorder or edit a
+/// released migration. A user id is never reused (`AUTOINCREMENT`), so a marker left behind
+/// by a removed user can never match a later one.
 fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
         M::up(
             "CREATE TABLE users (
-                id INTEGER PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL UNIQUE,
                 share_path TEXT NOT NULL,
                 disabled_at INTEGER
@@ -42,7 +42,18 @@ fn migrations() -> Migrations<'static> {
             ) STRICT;
             CREATE INDEX devices_by_user ON devices(user_id);",
         ),
-        // Migration 2 (photo storage): CREATE TABLE photos(user_id, sha256, ...).
+        // Photo metadata. The photos themselves are plain files on the user's share.
+        M::up(
+            "CREATE TABLE photos (
+                user_id INTEGER NOT NULL REFERENCES users(id),
+                sha256 TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                taken_at INTEGER,
+                created_at INTEGER NOT NULL,
+                UNIQUE (user_id, sha256)
+            ) STRICT;",
+        ),
     ])
 }
 
@@ -188,6 +199,25 @@ pub fn unix_now() -> i64 {
     i64::try_from(secs).expect("timestamp fits in i64")
 }
 
+/// Refuse a directory that group or others can write to: anyone who can write there can swap
+/// what is kept in it (the registry, or a CA key) for their own.
+///
+/// # Errors
+///
+/// Fails when the directory cannot be read or is writable by group or others.
+pub(crate) fn require_private_directory(directory: &Path) -> io::Result<()> {
+    if fs::metadata(directory)?.permissions().mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "directory {} is writable by group or others; refusing to keep secrets there",
+                directory.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Handle on the registry file. Cheap to clone: it only holds the path.
 #[derive(Debug, Clone)]
 pub struct Registry {
@@ -235,22 +265,34 @@ impl Registry {
         Ok(())
     }
 
+    /// Create the registry for the first time: the file must not exist yet (it is created
+    /// exclusively, so nothing, a symlink included, is ever followed or reused), then it is
+    /// set up like `migrate` does. A failure after the file was created removes it again.
+    ///
+    /// # Errors
+    ///
+    /// Fails with an `AlreadyExists` error when anything is at the registry's path, and
+    /// otherwise like `migrate`.
+    pub fn create(&self) -> Result<(), RegistryError> {
+        self.require_private_directory()?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&self.path)?;
+        self.migrate().inspect_err(|_| {
+            // The file is ours (created just above), so removing it cannot hurt anybody.
+            let _ = fs::remove_file(&self.path);
+        })
+    }
+
     fn require_private_directory(&self) -> Result<(), RegistryError> {
         let directory = self
             .path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        if fs::metadata(directory)?.permissions().mode() & 0o022 != 0 {
-            return Err(RegistryError::Io(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "directory {} is writable by group or others; refusing to keep the registry there",
-                    directory.display()
-                ),
-            )));
-        }
-        Ok(())
+        Ok(require_private_directory(directory)?)
     }
 
     /// Fail unless the registry file exists: only `init` may create it.
@@ -403,12 +445,14 @@ impl Registry {
         ))
     }
 
-    /// Insert a user and return its id. Used by tests now and by the user commands later.
+    /// Insert a user and return its id, without any of the checks `add_user` lets its caller
+    /// make. For tests only: production code adds users through `add_user`.
     ///
     /// # Errors
     ///
     /// Fails on a duplicate name or a database error.
-    pub fn insert_user(&self, name: &str, share_path: &str) -> Result<i64, RegistryError> {
+    #[cfg(test)]
+    pub(crate) fn insert_user(&self, name: &str, share_path: &str) -> Result<i64, RegistryError> {
         let conn = self.writer()?;
         conn.execute(
             "INSERT INTO users(name, share_path) VALUES (?1, ?2)",
@@ -465,6 +509,113 @@ impl Registry {
     }
 }
 
+/// Photo bookkeeping. Every query takes the authenticated user's id, so no row of
+/// another user can be read, probed or changed through it.
+impl Registry {
+    /// The share folder of a user, as stored when the user was created.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be read.
+    pub fn share_path_of(&self, user_id: i64) -> Result<Option<String>, RegistryError> {
+        Ok(self
+            .reader()?
+            .query_row(
+                "SELECT share_path FROM users WHERE id = ?1",
+                params![user_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Every user's id and share folder (used to sweep temporary files at start-up).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be read.
+    pub fn all_shares(&self) -> Result<Vec<(i64, String)>, RegistryError> {
+        let conn = self.reader()?;
+        let mut statement = conn.prepare("SELECT id, share_path FROM users ORDER BY id")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// For each hash, the path (relative to the user's share) recorded for it, if any.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be read.
+    pub fn photo_paths(
+        &self,
+        user_id: i64,
+        hashes: &[String],
+    ) -> Result<Vec<Option<String>>, RegistryError> {
+        let conn = self.reader()?;
+        let mut statement =
+            conn.prepare("SELECT rel_path FROM photos WHERE user_id = ?1 AND sha256 = ?2")?;
+        hashes
+            .iter()
+            .map(|hash| {
+                Ok(statement
+                    .query_row(params![user_id, hash], |row| row.get(0))
+                    .optional()?)
+            })
+            .collect()
+    }
+
+    /// Record a placed photo. `Ok(false)` means the user already has this photo
+    /// (an identical upload won the race), and nothing was changed.
+    ///
+    /// # Errors
+    ///
+    /// Fails on an unknown user or a database error.
+    pub fn insert_photo(
+        &self,
+        user_id: i64,
+        sha256: &str,
+        rel_path: &str,
+        size: i64,
+        taken_at: Option<i64>,
+        created_at: i64,
+    ) -> Result<bool, RegistryError> {
+        let changed = self.writer()?.execute(
+            "INSERT INTO photos(user_id, sha256, rel_path, size, taken_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(user_id, sha256) DO NOTHING",
+            params![user_id, sha256, rel_path, size, taken_at, created_at],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Drop the row of a photo whose file is gone. The path must match too, so a row
+    /// that a concurrent upload just replaced is never removed.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub fn delete_photo(
+        &self,
+        user_id: i64,
+        sha256: &str,
+        rel_path: &str,
+    ) -> Result<(), RegistryError> {
+        self.writer()?.execute(
+            "DELETE FROM photos WHERE user_id = ?1 AND sha256 = ?2 AND rel_path = ?3",
+            params![user_id, sha256, rel_path],
+        )?;
+        Ok(())
+    }
+
+    fn reader(&self) -> Result<Connection, rusqlite::Error> {
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(2))?;
+        Ok(conn)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,7 +649,7 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(tables, ["devices", "users"]);
+        assert_eq!(tables, ["devices", "photos", "users"]);
         let mode: String = conn
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
             .unwrap();
@@ -506,7 +657,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         let perms = std::fs::metadata(dir.path().join("registry.sqlite"))
             .unwrap()
             .permissions();
@@ -697,6 +848,21 @@ mod tests {
     }
 
     #[test]
+    fn a_user_id_is_never_reused_after_its_row_is_gone() {
+        let (dir, registry) = fresh();
+        let first = registry.insert_user("alice", "/srv/alice").unwrap();
+        let second = registry.insert_user("bob", "/srv/bob").unwrap();
+        // The newest row is removed by hand: a plain rowid would hand its id out again, and
+        // an old marker holding that id would then match a different user.
+        rusqlite::Connection::open(dir.path().join("registry.sqlite"))
+            .unwrap()
+            .execute("DELETE FROM users WHERE id = ?1", [second])
+            .unwrap();
+        let third = registry.insert_user("carol", "/srv/carol").unwrap();
+        assert!(first < second && second < third, "{first} {second} {third}");
+    }
+
+    #[test]
     fn user_names_are_unique() {
         let (_dir, registry) = fresh();
         registry.insert_user("alice", "/srv/a").unwrap();
@@ -741,6 +907,106 @@ mod tests {
         let err = registry.migrate().unwrap_err();
         assert!(matches!(err, RegistryError::Migration(_)), "{err}");
         assert!(err.to_string().contains("migration error"), "{err}");
+    }
+
+    fn photo_registry() -> (tempfile::TempDir, Registry, i64, i64) {
+        let (dir, registry) = fresh();
+        let alice = registry.insert_user("alice", "/srv/alice").unwrap();
+        let bob = registry.insert_user("bob", "/srv/bob").unwrap();
+        (dir, registry, alice, bob)
+    }
+
+    const HASH_A: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
+    const HASH_B: &str = "bb00000000000000000000000000000000000000000000000000000000000002";
+
+    #[test]
+    fn photo_rows_are_unique_per_user_and_scoped_by_user() {
+        let (_dir, registry, alice, bob) = photo_registry();
+        assert!(
+            registry
+                .insert_photo(alice, HASH_A, "2024/05/a.jpg", 3, Some(5), NOW)
+                .unwrap()
+        );
+        // The same photo for the same user is ignored, whatever its name.
+        assert!(
+            !registry
+                .insert_photo(alice, HASH_A, "2024/05/other.jpg", 3, None, NOW)
+                .unwrap()
+        );
+        // The same hash for another user is a different row.
+        assert!(
+            registry
+                .insert_photo(bob, HASH_A, "2020/01/a.jpg", 3, None, NOW)
+                .unwrap()
+        );
+        let found = registry
+            .photo_paths(alice, &[HASH_A.into(), HASH_B.into()])
+            .unwrap();
+        assert_eq!(found, [Some("2024/05/a.jpg".to_owned()), None]);
+        let found = registry.photo_paths(bob, &[HASH_A.into()]).unwrap();
+        assert_eq!(found, [Some("2020/01/a.jpg".to_owned())]);
+    }
+
+    #[test]
+    fn a_photo_row_needs_an_existing_user() {
+        let (_dir, registry, _alice, _bob) = photo_registry();
+        assert!(
+            registry
+                .insert_photo(99, HASH_A, "x/y/z", 1, None, NOW)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn deleting_a_stale_photo_row_matches_the_path_too() {
+        let (_dir, registry, alice, bob) = photo_registry();
+        registry
+            .insert_photo(alice, HASH_A, "2024/05/a.jpg", 3, None, NOW)
+            .unwrap();
+        registry
+            .insert_photo(bob, HASH_A, "2024/05/a.jpg", 3, None, NOW)
+            .unwrap();
+        registry
+            .delete_photo(alice, HASH_A, "2024/05/renamed.jpg")
+            .unwrap();
+        assert!(registry.photo_paths(alice, &[HASH_A.into()]).unwrap()[0].is_some());
+        registry
+            .delete_photo(alice, HASH_A, "2024/05/a.jpg")
+            .unwrap();
+        assert!(registry.photo_paths(alice, &[HASH_A.into()]).unwrap()[0].is_none());
+        // Bob's row is untouched.
+        assert!(registry.photo_paths(bob, &[HASH_A.into()]).unwrap()[0].is_some());
+    }
+
+    #[test]
+    fn share_paths_are_looked_up_by_user_id() {
+        let (_dir, registry, alice, bob) = photo_registry();
+        assert_eq!(
+            registry.share_path_of(alice).unwrap().as_deref(),
+            Some("/srv/alice")
+        );
+        assert_eq!(
+            registry.share_path_of(bob).unwrap().as_deref(),
+            Some("/srv/bob")
+        );
+        assert_eq!(registry.share_path_of(99).unwrap(), None);
+        let all = registry.all_shares().unwrap();
+        assert_eq!(
+            all,
+            [
+                (alice, "/srv/alice".to_owned()),
+                (bob, "/srv/bob".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn photo_queries_on_a_missing_database_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().join("absent.sqlite"));
+        assert!(registry.share_path_of(1).is_err());
+        assert!(registry.all_shares().is_err());
+        assert!(registry.photo_paths(1, &[HASH_A.into()]).is_err());
     }
 
     #[test]

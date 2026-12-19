@@ -8,8 +8,11 @@ mod device_slots;
 mod idle;
 pub mod logging;
 pub mod names;
+mod photo_api;
+pub mod photos;
 pub mod registry;
 pub mod server;
+mod share_fs;
 pub mod share_marker;
 pub mod tls;
 

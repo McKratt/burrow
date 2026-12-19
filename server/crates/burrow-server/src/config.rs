@@ -55,6 +55,13 @@ pub struct Limits {
     pub max_connections_per_device: usize,
     /// Most hashes accepted in one `have` request. Default 1000.
     pub max_hashes_per_have: usize,
+    /// Photo uploads one user may write at once; further uploads wait for a slot, then
+    /// get a 503. Default 4.
+    pub max_writes_per_user: usize,
+    /// Seconds one blocking storage step (a write, an fsync, a folder listing) may take
+    /// before the request is answered with 503. Must be below `idle_timeout_secs`,
+    /// because a handler that stays silent for longer is cut. Default 30.
+    pub io_timeout_secs: u64,
 }
 
 impl Default for Limits {
@@ -67,6 +74,8 @@ impl Default for Limits {
             idle_timeout_secs: 60,
             max_connections_per_device: 8,
             max_hashes_per_have: 1000,
+            max_writes_per_user: 4,
+            io_timeout_secs: 30,
         }
     }
 }
@@ -87,6 +96,11 @@ impl Limits {
         Duration::from_secs(self.idle_timeout_secs)
     }
 
+    #[must_use]
+    pub fn io_timeout(&self) -> Duration {
+        Duration::from_secs(self.io_timeout_secs)
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         let checks = [
             ("max_photo_bytes", self.max_photo_bytes == 0),
@@ -102,13 +116,20 @@ impl Limits {
                 self.max_connections_per_device == 0,
             ),
             ("max_hashes_per_have", self.max_hashes_per_have == 0),
+            ("max_writes_per_user", self.max_writes_per_user == 0),
+            ("io_timeout_secs", self.io_timeout_secs == 0),
         ];
-        match checks.iter().find(|(_, zero)| *zero) {
-            Some((key, _)) => Err(ConfigError::Invalid(format!(
+        if let Some((key, _)) = checks.iter().find(|(_, zero)| *zero) {
+            return Err(ConfigError::Invalid(format!(
                 "limits.{key} must be greater than 0"
-            ))),
-            None => Ok(()),
+            )));
         }
+        if self.io_timeout_secs >= self.idle_timeout_secs {
+            return Err(ConfigError::Invalid(
+                "limits.io_timeout_secs must be less than limits.idle_timeout_secs".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -207,6 +228,8 @@ mod tests {
         assert_eq!(cfg.limits.idle_timeout_secs, 60);
         assert_eq!(cfg.limits.max_connections_per_device, 8);
         assert_eq!(cfg.limits.max_hashes_per_have, 1000);
+        assert_eq!(cfg.limits.max_writes_per_user, 4);
+        assert_eq!(cfg.limits.io_timeout_secs, 30);
         assert_eq!(cfg.storage_root, std::path::PathBuf::from("/srv/burrow"));
     }
 
@@ -224,6 +247,8 @@ mod tests {
             idle_timeout_secs = 6
             max_connections_per_device = 7
             max_hashes_per_have = 5
+            max_writes_per_user = 3
+            io_timeout_secs = 2
             "#
         );
         let cfg = Config::parse(&text).unwrap();
@@ -236,6 +261,8 @@ mod tests {
         assert_eq!(cfg.limits.idle_timeout_secs, 6);
         assert_eq!(cfg.limits.max_connections_per_device, 7);
         assert_eq!(cfg.limits.max_hashes_per_have, 5);
+        assert_eq!(cfg.limits.max_writes_per_user, 3);
+        assert_eq!(cfg.limits.io_timeout(), Duration::from_secs(2));
     }
 
     #[test]
@@ -271,10 +298,25 @@ mod tests {
             "idle_timeout_secs",
             "max_connections_per_device",
             "max_hashes_per_have",
+            "max_writes_per_user",
+            "io_timeout_secs",
         ] {
             let err = Config::parse(&format!("{MINIMAL}\n[limits]\n{key} = 0\n")).unwrap_err();
             assert!(err.to_string().contains(key), "{key}: {err}");
         }
+    }
+
+    #[test]
+    fn the_io_timeout_must_stay_below_the_idle_timeout() {
+        for (io, idle) in [(60, 60), (61, 60)] {
+            let text = format!(
+                "{MINIMAL}\n[limits]\nio_timeout_secs = {io}\nidle_timeout_secs = {idle}\n"
+            );
+            let err = Config::parse(&text).unwrap_err();
+            assert!(err.to_string().contains("io_timeout_secs"), "{err}");
+        }
+        let ok = format!("{MINIMAL}\n[limits]\nio_timeout_secs = 59\nidle_timeout_secs = 60\n");
+        assert!(Config::parse(&ok).is_ok());
     }
 
     #[test]

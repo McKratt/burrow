@@ -16,14 +16,17 @@ name = "burrow-server"
 path = "src/main.rs"
 
 [dependencies]
+aws-lc-rs.workspace = true
 axum.workspace = true
 burrow-pki.workspace = true
 clap.workspace = true
+http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+percent-encoding.workspace = true
 rusqlite.workspace = true
-rustix.workspace = true
 rusqlite_migration.workspace = true
+rustix.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
@@ -38,6 +41,8 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 pem.workspace = true
 http-body-util.workspace = true
+# `process` (euid, umask) is for tests only.
+rustix = { workspace = true, features = ["process"] }
 hyper = { workspace = true, features = ["client"] }
 rcgen.workspace = true
 x509-parser.workspace = true
@@ -45,5 +50,4 @@ serde_json.workspace = true
 # TLS 1.2 is enabled for tests only, to prove the server refuses it.
 rustls = { workspace = true, features = ["tls12"] }
 tempfile.workspace = true
-time.workspace = true
 tower.workspace = true

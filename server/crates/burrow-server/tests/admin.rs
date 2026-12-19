@@ -94,6 +94,8 @@ fn every_admin_command_needs_init_first_and_never_creates_the_registry() {
     env.run_ok(&["ca", "init", "--dir", "{ca}"]);
     let csr = env.write_csr("x.csr", &AdminEnv::new_device_key().1);
     let csr = csr.to_str().unwrap();
+    let never = env.dir.path().join("never-written");
+    let never_text = never.to_str().unwrap();
     for args in [
         vec!["users", "add", "--config", "{config}", "--name", "alice"],
         vec!["users", "list", "--config", "{config}"],
@@ -123,7 +125,7 @@ fn every_admin_command_needs_init_first_and_never_creates_the_registry() {
             "--label",
             "p",
             "--out",
-            "/tmp/never",
+            never_text,
             "--confirm-key-fingerprint",
             "ab",
         ],
@@ -132,6 +134,7 @@ fn every_admin_command_needs_init_first_and_never_creates_the_registry() {
         assert!(err.contains("init"), "{args:?}: {err}");
     }
     assert!(!env.registry_path.exists());
+    assert!(!never.exists());
 }
 
 // ---------------------------------------------------------------- certificate authority
@@ -185,6 +188,50 @@ fn ca_init_never_overwrites_an_existing_ca() {
         fs::remove_file(env.ca_dir.join(existing)).unwrap();
         env.run_ok(&["ca", "init", "--dir", "{ca}"]);
     }
+}
+
+#[test]
+fn a_secrets_directory_that_group_or_others_can_write_is_refused() {
+    let env = AdminEnv::new();
+    for unsafe_mode in [0o770, 0o707, 0o777] {
+        fs::create_dir(&env.ca_dir).unwrap();
+        fs::set_permissions(&env.ca_dir, fs::Permissions::from_mode(unsafe_mode)).unwrap();
+        let err = env.run(&["ca", "init", "--dir", "{ca}"]).unwrap_err();
+        assert!(err.contains("writable by group or others"), "{err}");
+        assert_eq!(fs::read_dir(&env.ca_dir).unwrap().count(), 0);
+        fs::remove_dir(&env.ca_dir).unwrap();
+    }
+    // A private directory that already exists is used as it is, and never made wider.
+    fs::create_dir(&env.ca_dir).unwrap();
+    fs::set_permissions(&env.ca_dir, fs::Permissions::from_mode(0o750)).unwrap();
+    env.run_ok(&["ca", "init", "--dir", "{ca}"]);
+    assert_eq!(mode(&env.ca_dir), 0o750);
+    // The same rule protects the folder that receives the server's private key.
+    fs::set_permissions(&env.pki_dir, fs::Permissions::from_mode(0o775)).unwrap();
+    let err = env
+        .run(&[
+            "ca",
+            "issue-server",
+            "--ca-dir",
+            "{ca}",
+            "--san",
+            "localhost",
+            "--out",
+            "{pki}",
+        ])
+        .unwrap_err();
+    assert!(err.contains("writable by group or others"), "{err}");
+    assert!(!env.pki_dir.join("server.key").exists());
+}
+
+#[test]
+fn init_never_follows_a_link_left_where_the_registry_goes() {
+    let env = AdminEnv::new();
+    let elsewhere = env.dir.path().join("elsewhere.sqlite");
+    symlink(&elsewhere, &env.registry_path).unwrap();
+    let err = env.run(&["init", "--config", "{config}"]).unwrap_err();
+    assert!(err.contains("already exists"), "{err}");
+    assert!(!elsewhere.exists(), "nothing may be created through a link");
 }
 
 #[test]
@@ -390,7 +437,7 @@ fn shares_that_contain_or_sit_inside_another_share_are_refused() {
         ])
     };
     add("outer-user", &outer).unwrap();
-    // Remove the marker so the nesting rule, not the marker, is what refuses.
+    // The inner folder has no marker of its own: the nesting rule is what refuses.
     let err = add("inner-user", &inner).unwrap_err();
     assert!(err.contains("another user's share"), "{err}");
     assert!(!inner.join(MARKER_FILE_NAME).exists());
@@ -424,6 +471,73 @@ fn shares_that_contain_or_sit_inside_another_share_are_refused() {
     fs::create_dir(&sibling).unwrap();
     add("sibling-user", &sibling).unwrap();
     assert_eq!(registry_of(&env).list_users().unwrap().len(), 3);
+}
+
+#[test]
+fn a_share_that_cannot_be_opened_is_refused_and_no_user_is_left_behind() {
+    if rustix::process::geteuid().is_root() {
+        return; // root ignores permission bits
+    }
+    let env = ready();
+    let share = env.storage_root.join("alice");
+    fs::create_dir(&share).unwrap();
+    fs::set_permissions(&share, fs::Permissions::from_mode(0o000)).unwrap();
+    let err = env
+        .run(&["users", "add", "--config", "{config}", "--name", "alice"])
+        .unwrap_err();
+    fs::set_permissions(&share, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(err.contains("not usable"), "{err}");
+    assert!(registry_of(&env).list_users().unwrap().is_empty());
+    assert!(!share.join(MARKER_FILE_NAME).exists());
+}
+
+#[test]
+fn nesting_is_decided_by_folder_identity_not_by_the_text_of_the_stored_path() {
+    let env = ready();
+    let real = env.dir.path().join("real");
+    let inner = real.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    let alias = env.dir.path().join("alias");
+    symlink(&real, &alias).unwrap();
+    // A registry row whose path is not the canonical one (written by hand, or on a mount that
+    // keeps the case it was typed with): its text shares nothing with the real folders.
+    let legacy = |name: &str, path: &Path| {
+        rusqlite::Connection::open(&env.registry_path)
+            .unwrap()
+            .execute(
+                "INSERT INTO users(name, share_path) VALUES (?1, ?2)",
+                (name, path.to_str().unwrap()),
+            )
+            .unwrap();
+    };
+    let add = |name: &str, share: &Path| {
+        env.run(&[
+            "users",
+            "add",
+            "--config",
+            "{config}",
+            "--name",
+            name,
+            "--share",
+            share.to_str().unwrap(),
+        ])
+    };
+    legacy("legacy", &alias);
+    let err = add("inside", &inner).unwrap_err();
+    assert!(err.contains("another user's share"), "{err}");
+    assert!(!inner.join(MARKER_FILE_NAME).exists());
+
+    // The other direction: the stored path leads into a folder that a new share would contain.
+    let around = env.dir.path().join("around");
+    let within = around.join("within");
+    fs::create_dir_all(&within).unwrap();
+    let within_alias = env.dir.path().join("within-alias");
+    symlink(&within, &within_alias).unwrap();
+    legacy("legacy-two", &within_alias);
+    let err = add("outside", &around).unwrap_err();
+    assert!(err.contains("another user's share"), "{err}");
+    assert!(!around.join(MARKER_FILE_NAME).exists());
+    assert_eq!(registry_of(&env).list_users().unwrap().len(), 2);
 }
 
 #[test]
@@ -580,6 +694,10 @@ fn a_wrong_confirmation_signs_nothing() {
     ] {
         let err = enrollment.sign("alice", "phone", &confirm).unwrap_err();
         assert!(err.contains("confirm"), "{confirm:?}: {err}");
+        assert!(
+            !err.contains(&shown),
+            "a refused confirmation must not reveal the fingerprint to copy: {err}"
+        );
         assert!(!Path::new(&enrollment.bundle).exists());
         assert!(registry_of(&env).list_devices(None).unwrap().is_empty());
     }
@@ -643,6 +761,8 @@ fn enroll_sign_refuses_bad_requests_and_labels() {
         .unwrap_err();
     assert!(err.contains("label"), "{err}");
 
+    let never = env.dir.path().join("never-written");
+    let never_text = never.to_str().unwrap();
     let missing = env
         .run(&[
             "enroll",
@@ -658,12 +778,13 @@ fn enroll_sign_refuses_bad_requests_and_labels() {
             "--label",
             "p",
             "--out",
-            "/tmp/never-written",
+            never_text,
             "--confirm-key-fingerprint",
             "ab",
         ])
         .unwrap_err();
     assert!(missing.contains("cannot read"), "{missing}");
+    assert!(!never.exists());
     assert!(registry_of(&env).list_devices(None).unwrap().is_empty());
 }
 
@@ -853,7 +974,11 @@ async fn revoking_a_device_and_disabling_a_user_take_effect_on_a_running_server(
     ]);
 
     let status_after = blocking(move || open.get("/v1/whoami").map(|r| r.status)).await;
-    assert!(matches!(status_after, Ok(403) | Err(_)), "{status_after:?}");
+    assert_eq!(
+        status_after.unwrap(),
+        403,
+        "the open connection must be refused"
+    );
     let config = client_config(&env.ca_cert_der(), Some(&phone), &[&rustls::version::TLS13]);
     let rejected = blocking(move || Client::open(addr, config).expect_tls_rejection()).await;
     assert!(rejected.contains("AccessDenied"), "{rejected}");
@@ -863,14 +988,34 @@ async fn revoking_a_device_and_disabling_a_user_take_effect_on_a_running_server(
         "other devices keep working"
     );
 
+    // A connection opened before the user is disabled stops at its next request too.
+    let tablet_config = client_config(
+        &env.ca_cert_der(),
+        Some(&tablet),
+        &[&rustls::version::TLS13],
+    );
+    let mut open_tablet = blocking(move || {
+        let mut client = Client::open(addr, tablet_config);
+        assert_eq!(client.get("/v1/whoami").unwrap().status, 200);
+        client
+    })
+    .await;
     env.run_ok(&[
         "users", "disable", "--config", "{config}", "--name", "alice",
     ]);
-    for device in [&tablet] {
-        let config = client_config(&env.ca_cert_der(), Some(device), &[&rustls::version::TLS13]);
-        let rejected = blocking(move || Client::open(addr, config).expect_tls_rejection()).await;
-        assert!(rejected.contains("AccessDenied"), "{rejected}");
-    }
+    let status_after = blocking(move || open_tablet.get("/v1/whoami").map(|r| r.status)).await;
+    assert_eq!(
+        status_after.unwrap(),
+        403,
+        "the open connection must be refused"
+    );
+    let config = client_config(
+        &env.ca_cert_der(),
+        Some(&tablet),
+        &[&rustls::version::TLS13],
+    );
+    let rejected = blocking(move || Client::open(addr, config).expect_tls_rejection()).await;
+    assert!(rejected.contains("AccessDenied"), "{rejected}");
     assert_eq!(
         whoami(addr, &env, &bobs).await.unwrap().0,
         200,
@@ -957,6 +1102,8 @@ fn an_oversized_request_file_is_refused_without_being_parsed() {
     let env = ready();
     env.add_user("alice");
     let csr = env.write_csr("huge.csr", &"A".repeat(20_000));
+    let never = env.dir.path().join("never-written");
+    let never_text = never.to_str().unwrap();
     let err = env
         .run(&[
             "enroll",
@@ -972,12 +1119,13 @@ fn an_oversized_request_file_is_refused_without_being_parsed() {
             "--label",
             "p",
             "--out",
-            "/tmp/never-written",
+            never_text,
             "--confirm-key-fingerprint",
             "ab",
         ])
         .unwrap_err();
     assert!(err.contains("too large"), "{err}");
+    assert!(!never.exists());
 }
 
 #[test]

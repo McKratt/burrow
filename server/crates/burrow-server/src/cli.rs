@@ -236,14 +236,19 @@ pub fn execute(
         }) => {
             let enrollment =
                 admin::Enrollment::prepare(&Config::load(&config)?, &ca_dir, &csr, &user, &label)?;
-            let shown = enrollment.key_fingerprint();
-            writeln!(out, "Request key fingerprint (SHA-256): {shown}")?;
+            // The request key's fingerprint is not shown before the admin has confirmed it: a
+            // confirmation that was copied from this program's own output would prove nothing.
             confirm_key(
-                shown,
+                enrollment.key_fingerprint(),
                 confirm_key_fingerprint.as_deref(),
                 interactive,
                 input,
+                &mut io::stderr(),
+            )?;
+            writeln!(
                 out,
+                "request key fingerprint (SHA-256): {}",
+                enrollment.key_fingerprint()
             )?;
             let enrolled = enrollment.sign(&bundle)?;
             writeln!(out, "bundle written to {}", bundle.display())?;
@@ -356,21 +361,28 @@ fn canonical_fingerprint(text: &str) -> String {
 
 /// Make the admin confirm the request key: with the flag when there is no terminal, by typing
 /// the fingerprint shown on the device when there is one. There is no way to skip it.
+///
+/// The prompt goes to `prompt` (standard error), never to the command's output, and the
+/// computed fingerprint is revealed only when a typed confirmation did not match: showing it
+/// first would let the admin copy it instead of reading it from the device.
 fn confirm_key(
     computed: &str,
     flag: Option<&str>,
     interactive: bool,
     input: &mut impl BufRead,
-    out: &mut impl Write,
+    prompt: &mut impl Write,
 ) -> Result<(), BoxError> {
-    let answer = match flag {
-        Some(flag) => flag.to_owned(),
+    let (answer, typed) = match flag {
+        Some(flag) => (flag.to_owned(), false),
         None if interactive => {
-            write!(out, "Type the fingerprint shown on the device to confirm: ")?;
-            out.flush()?;
+            write!(
+                prompt,
+                "Type the fingerprint shown on the device to confirm: "
+            )?;
+            prompt.flush()?;
             let mut line = String::new();
             input.read_line(&mut line)?;
-            line
+            (line, true)
         }
         None => {
             return Err("standard input is not a terminal: pass --confirm-key-fingerprint <hex> with the fingerprint shown on the device".into());
@@ -378,6 +390,11 @@ fn confirm_key(
     };
     if canonical_fingerprint(&answer) == computed {
         Ok(())
+    } else if typed {
+        Err(format!(
+            "the typed fingerprint does not match the request key (it is {computed}); nothing was signed"
+        )
+        .into())
     } else {
         Err("the confirmed fingerprint does not match the request key; nothing was signed".into())
     }
@@ -422,20 +439,21 @@ mod tests {
 
     const SHOWN: &str = "ab12";
 
+    /// The result, and what was written to the prompt (standard error).
     fn confirm(
         flag: Option<&str>,
         interactive: bool,
         typed: &str,
     ) -> (Result<(), BoxError>, String) {
-        let mut out = Vec::new();
+        let mut prompt = Vec::new();
         let result = confirm_key(
             SHOWN,
             flag,
             interactive,
             &mut io::Cursor::new(typed.to_owned()),
-            &mut out,
+            &mut prompt,
         );
-        (result, String::from_utf8(out).unwrap())
+        (result, String::from_utf8(prompt).unwrap())
     }
 
     #[test]
@@ -465,6 +483,10 @@ mod tests {
         assert!(result.is_ok());
         assert!(shown.contains("confirm"), "{shown}");
         assert!(
+            !shown.contains(SHOWN),
+            "the computed fingerprint must not be shown before it is typed: {shown}"
+        );
+        assert!(
             confirm(None, true, "yes\n").0.is_err(),
             "a bare yes is not a confirmation"
         );
@@ -472,6 +494,19 @@ mod tests {
             confirm(None, true, "").0.is_err(),
             "end of input is not a confirmation"
         );
+    }
+
+    #[test]
+    fn the_computed_fingerprint_appears_only_after_a_typed_mismatch() {
+        let (result, prompt) = confirm(None, true, "ffff\n");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains(SHOWN), "{err}");
+        assert!(!prompt.contains(SHOWN), "{prompt}");
+        // A flag that does not match, with no terminal involved, reveals nothing.
+        let err = confirm(Some("ffff"), false, "").0.unwrap_err().to_string();
+        assert!(!err.contains(SHOWN), "{err}");
+        // A confirmation with the flag never prompts at all.
+        assert!(confirm(Some(SHOWN), true, "").1.is_empty());
     }
 
     #[test]

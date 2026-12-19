@@ -44,6 +44,33 @@ pub fn write_private(path: &std::path::Path, content: &str) {
     file.write_all(content.as_bytes()).unwrap();
 }
 
+/// Make every file and folder the server creates prove it sets its modes explicitly: with
+/// this umask, anything that leaned on the default would come out unreadable for the group.
+pub fn strict_umask() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o077));
+    });
+}
+
+pub fn share_path(base: &std::path::Path, user: &str) -> PathBuf {
+    base.join("shares").join(user)
+}
+
+/// A user whose share is a real folder holding its marker, as `users add` leaves it.
+pub fn add_user_with_share(registry: &Registry, base: &std::path::Path, name: &str) -> i64 {
+    let path = share_path(base, name);
+    std::fs::create_dir_all(&path).unwrap();
+    registry
+        .add_user(
+            name,
+            path.to_str().unwrap(),
+            |_| Ok(()),
+            |id| burrow_server::share_marker::write_share_marker(&path, id),
+        )
+        .unwrap()
+}
+
 /// A certificate with its private key, as a device or the server would hold it.
 #[derive(Clone)]
 pub struct Identity {
@@ -175,6 +202,7 @@ pub struct Fixture {
     /// Valid certificate whose registry entry has expired.
     pub expired_in_registry: Identity,
     pub alice_id: i64,
+    pub bob_id: i64,
 }
 
 #[derive(Default)]
@@ -186,6 +214,7 @@ pub struct FixtureOptions {
 
 impl Fixture {
     pub fn new(options: FixtureOptions) -> Self {
+        strict_umask();
         let dir = tempfile::tempdir().unwrap();
         let ca = Ca::new("burrow test ca");
         let other_ca = Ca::new("some other ca");
@@ -200,9 +229,9 @@ impl Fixture {
         let registry = Registry::new(path("registry.sqlite"));
         registry.migrate().unwrap();
         let now = unix_now();
-        let alice_id = registry.insert_user("alice", "/srv/alice").unwrap();
-        let bob_id = registry.insert_user("bob", "/srv/bob").unwrap();
-        let carol_id = registry.insert_user("carol", "/srv/carol").unwrap();
+        let alice_id = add_user_with_share(&registry, dir.path(), "alice");
+        let bob_id = add_user_with_share(&registry, dir.path(), "bob");
+        let carol_id = add_user_with_share(&registry, dir.path(), "carol");
         let register = |identity: &Identity, user: i64, expires_at: i64| {
             registry
                 .insert_device(&identity.fingerprint, user, "test device", now, expires_at)
@@ -254,7 +283,29 @@ impl Fixture {
             disabled_user,
             expired_in_registry,
             alice_id,
+            bob_id,
         }
+    }
+
+    /// The share folder of a fixture user (`alice`, `bob` or `carol`).
+    pub fn share(&self, user: &str) -> PathBuf {
+        share_path(self.dir.path(), user)
+    }
+
+    /// Add a user with a real share folder (and its marker) and one registered device.
+    pub fn add_user_with_device(&self, name: &str) -> (i64, Identity) {
+        let id = add_user_with_share(&self.registry, self.dir.path(), name);
+        let device = self.ca.client(Validity::Valid);
+        self.registry
+            .insert_device(
+                &device.fingerprint,
+                id,
+                "test device",
+                unix_now(),
+                unix_now() + 7 * 24 * 3600,
+            )
+            .unwrap();
+        (id, device)
     }
 
     pub async fn start(&self) -> RunningServer {
@@ -390,6 +441,52 @@ impl Client {
             self.stream,
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
         )?;
+        self.stream.flush()?;
+        self.read_response()
+    }
+
+    /// Send one request with a `Content-Length` body and read the response.
+    pub fn send(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> io::Result<Response> {
+        let mut head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+        self.stream.write_all(head.as_bytes())?;
+        self.stream.write_all(body)?;
+        self.stream.flush()?;
+        self.read_response()
+    }
+
+    /// Send one request with a chunked body (no `Content-Length`) and read the response.
+    pub fn send_chunked(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        chunks: &[&[u8]],
+    ) -> io::Result<Response> {
+        let mut request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n"
+        );
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        let mut bytes = request.into_bytes();
+        for chunk in chunks {
+            bytes.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            bytes.extend_from_slice(chunk);
+            bytes.extend_from_slice(b"\r\n");
+        }
+        bytes.extend_from_slice(b"0\r\n\r\n");
+        self.stream.write_all(&bytes)?;
         self.stream.flush()?;
         self.read_response()
     }

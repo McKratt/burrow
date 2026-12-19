@@ -6,12 +6,14 @@
 use std::{
     fmt, fs,
     io::{self, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::fd::{AsFd, OwnedFd},
     path::Path,
 };
 
+use crate::share_fs::open_root;
+
 use rustix::{
-    fs::{Mode, OFlags},
+    fs::{AtFlags, CWD, Mode, OFlags, fchmod, openat, unlinkat},
     io::Errno,
 };
 
@@ -20,6 +22,8 @@ pub const MARKER_FILE_NAME: &str = ".burrow-share";
 
 /// The marker holds a decimal user id, so it is tiny; anything larger is not ours.
 const MAX_MARKER_BYTES: u64 = 32;
+
+const MARKER_MODE: Mode = Mode::from_bits_truncate(0o640);
 
 #[derive(Debug)]
 pub enum MarkerError {
@@ -42,42 +46,94 @@ impl fmt::Display for MarkerError {
 
 impl std::error::Error for MarkerError {}
 
-/// Create the marker for `user_id`. Never overwrites: an existing marker is an error.
+/// Create the marker for `user_id` in the share folder at `share_root`, which must be a
+/// folder, not a link. Never overwrites: an existing marker is an error. See
+/// [`write_share_marker_at`].
 ///
 /// # Errors
 ///
 /// Fails with `AlreadyExists` when a marker (or anything else of that name) is there,
 /// and with the underlying error when the file cannot be created or written.
 pub fn write_share_marker(share_root: &Path, user_id: i64) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o640)
-        .open(share_root.join(MARKER_FILE_NAME))?;
+    write_share_marker_at(&open_root(share_root)?, user_id)
+}
+
+/// Create the marker for `user_id` in the open share folder `root`, relative to that
+/// handle and without following a link. Never overwrites. A marker that cannot be written
+/// completely is removed again (it was created a moment ago, so it is ours).
+///
+/// # Errors
+///
+/// Fails with `AlreadyExists` when a marker (or anything else of that name) is there,
+/// and with the underlying error when the file cannot be created or written.
+pub fn write_share_marker_at(root: &impl AsFd, user_id: i64) -> io::Result<()> {
+    let fd = openat(
+        root,
+        MARKER_FILE_NAME,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        MARKER_MODE,
+    )?;
+    let mut file = fs::File::from(fd);
     // The mode is set explicitly so the umask cannot make it narrower or wider than documented.
-    let written = file
-        .set_permissions(fs::Permissions::from_mode(0o640))
+    let written = fchmod(&file, MARKER_MODE)
+        .map_err(io::Error::from)
         .and_then(|()| file.write_all(user_id.to_string().as_bytes()))
         .and_then(|()| file.sync_all());
     if written.is_err() {
-        // We created this file a moment ago, so removing it cannot touch anybody else's marker.
-        let _ = fs::remove_file(share_root.join(MARKER_FILE_NAME));
+        let _ = remove_share_marker_at(root);
     }
     written
 }
 
-/// Check that the share root holds the marker of `user_id`. The marker is never reached through a symlink.
+/// Remove the marker from the open share folder `root`, relative to that handle.
+///
+/// Only for a marker this process created: it removes whatever has that name.
+///
+/// # Errors
+///
+/// Fails when there is nothing to remove or it cannot be removed.
+pub fn remove_share_marker_at(root: &impl AsFd) -> io::Result<()> {
+    Ok(unlinkat(root, MARKER_FILE_NAME, AtFlags::empty())?)
+}
+
+/// Check that the share root at `share_root` holds the marker of `user_id`. The marker is
+/// never reached through a symlink. This follows the path, so it is for the admin commands;
+/// the server uses [`verify_share_marker_at`] on a folder it has already opened.
 ///
 /// # Errors
 ///
 /// [`MarkerError::Missing`], [`MarkerError::Mismatch`] or an I/O error.
 pub fn verify_share_marker(share_root: &Path, user_id: i64) -> Result<(), MarkerError> {
-    let fd = rustix::fs::open(
+    let fd = openat(
+        CWD,
         share_root.join(MARKER_FILE_NAME),
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        marker_flags(),
         Mode::empty(),
+    );
+    check_marker(fd, user_id)
+}
+
+/// Check that the open share folder `root` holds the marker of `user_id`, looking relative to
+/// that handle. Whatever is swapped in behind the path afterwards cannot change the answer for
+/// this folder, and the same handle is then used for every later operation.
+///
+/// # Errors
+///
+/// [`MarkerError::Missing`], [`MarkerError::Mismatch`] or an I/O error.
+pub fn verify_share_marker_at(root: &impl AsFd, user_id: i64) -> Result<(), MarkerError> {
+    check_marker(
+        openat(root, MARKER_FILE_NAME, marker_flags(), Mode::empty()),
+        user_id,
     )
-    .map_err(|errno| match errno {
+}
+
+fn marker_flags() -> OFlags {
+    // NONBLOCK so a FIFO put in the marker's place cannot hang the open.
+    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
+}
+
+fn check_marker(opened: Result<OwnedFd, Errno>, user_id: i64) -> Result<(), MarkerError> {
+    let fd = opened.map_err(|errno| match errno {
         Errno::NOENT => MarkerError::Missing,
         // The marker itself is a symlink: not something this server wrote.
         Errno::LOOP => MarkerError::Mismatch,
@@ -101,7 +157,7 @@ pub fn verify_share_marker(share_root: &Path, user_id: i64) -> Result<(), Marker
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
@@ -232,6 +288,97 @@ mod tests {
             verify_share_marker(&file, 7),
             Err(MarkerError::Io(_))
         ));
+    }
+
+    #[test]
+    fn the_check_relative_to_an_open_folder_judges_that_folder_whatever_is_swapped_in_behind_the_path()
+     {
+        let parent = dir();
+        let path = parent.path().join("share");
+        fs::create_dir(&path).unwrap();
+        write_share_marker(&path, 7).unwrap();
+        let root = open_root(&path).unwrap();
+        // The mount drops and an impostor folder, with another user's marker, takes the path.
+        fs::rename(&path, parent.path().join("moved")).unwrap();
+        fs::create_dir(&path).unwrap();
+        write_share_marker(&path, 8).unwrap();
+        verify_share_marker_at(&root, 7).unwrap();
+        assert!(matches!(
+            verify_share_marker_at(&root, 8),
+            Err(MarkerError::Mismatch)
+        ));
+        // The path-based check, by contrast, now sees the impostor.
+        verify_share_marker(&path, 8).unwrap();
+        // A link put in the path's place is never followed either.
+        fs::remove_dir_all(&path).unwrap();
+        symlink(parent.path().join("moved"), &path).unwrap();
+        assert!(open_root(&path).is_err());
+        verify_share_marker_at(&root, 7).unwrap();
+    }
+
+    #[test]
+    fn the_check_relative_to_an_open_folder_reports_missing_and_refuses_links_and_other_files() {
+        let share = dir();
+        let root = open_root(share.path()).unwrap();
+        assert!(matches!(
+            verify_share_marker_at(&root, 7),
+            Err(MarkerError::Missing)
+        ));
+        let marker = share.path().join(MARKER_FILE_NAME);
+        fs::create_dir(&marker).unwrap();
+        assert!(matches!(
+            verify_share_marker_at(&root, 7),
+            Err(MarkerError::Mismatch)
+        ));
+        fs::remove_dir(&marker).unwrap();
+        let elsewhere = dir();
+        fs::write(elsewhere.path().join("real"), "7").unwrap();
+        symlink(elsewhere.path().join("real"), &marker).unwrap();
+        assert!(matches!(
+            verify_share_marker_at(&root, 7),
+            Err(MarkerError::Mismatch)
+        ));
+    }
+
+    #[test]
+    fn writing_and_removing_through_an_open_folder_stay_in_that_folder() {
+        let parent = dir();
+        let path = parent.path().join("share");
+        fs::create_dir(&path).unwrap();
+        let root = open_root(&path).unwrap();
+        // The path now leads to an impostor folder that already has a marker of its own.
+        fs::rename(&path, parent.path().join("moved")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join(MARKER_FILE_NAME), "someone else").unwrap();
+        write_share_marker_at(&root, 7).unwrap();
+        assert_eq!(
+            fs::read_to_string(parent.path().join("moved").join(MARKER_FILE_NAME)).unwrap(),
+            "7"
+        );
+        remove_share_marker_at(&root).unwrap();
+        assert!(!parent.path().join("moved").join(MARKER_FILE_NAME).exists());
+        assert_eq!(
+            fs::read_to_string(path.join(MARKER_FILE_NAME)).unwrap(),
+            "someone else",
+            "the impostor's marker must not be touched"
+        );
+        // Nothing left to remove, and an existing marker is never overwritten.
+        assert!(remove_share_marker_at(&root).is_err());
+        write_share_marker_at(&root, 7).unwrap();
+        assert_eq!(
+            write_share_marker_at(&root, 8).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn a_marker_in_a_share_that_is_a_link_is_refused() {
+        let share = dir();
+        let links = dir();
+        let link = links.path().join("link");
+        symlink(share.path(), &link).unwrap();
+        assert!(write_share_marker(&link, 7).is_err());
+        assert!(!share.path().join(MARKER_FILE_NAME).exists());
     }
 
     #[test]

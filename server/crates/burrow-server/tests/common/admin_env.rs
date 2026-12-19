@@ -28,6 +28,8 @@ pub struct AdminEnv {
 
 impl AdminEnv {
     pub fn new() -> Self {
+        // Every mode the commands set must be explicit, not an accident of the usual umask.
+        super::strict_umask();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let state = root.join("state");

@@ -8,6 +8,36 @@ pub use authority::{
 
 use aws_lc_rs::{digest, rand};
 
+/// Unicode general category Cf, from the Unicode Character Database (the standard library has
+/// no category lookup, and a crate for one table is not worth the dependency). Zero-width,
+/// direction-override and similar characters make two different names look alike, so names
+/// and device labels refuse them.
+#[must_use]
+pub fn is_format_character(c: char) -> bool {
+    matches!(u32::from(c),
+        0x00AD
+        | 0x0600..=0x0605
+        | 0x061C
+        | 0x06DD
+        | 0x070F
+        | 0x0890..=0x0891
+        | 0x08E2
+        | 0x180E
+        | 0x200B..=0x200F
+        | 0x202A..=0x202E
+        | 0x2060..=0x2064
+        | 0x2066..=0x206F
+        | 0xFEFF
+        | 0xFFF9..=0xFFFB
+        | 0x110BD
+        | 0x110CD
+        | 0x13430..=0x1343F
+        | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A
+        | 0xE0001
+        | 0xE0020..=0xE007F)
+}
+
 /// Device fingerprint: lowercase hex SHA-256 of the certificate's DER encoding.
 ///
 /// This is the single definition used by the registry, the TLS verifier and
@@ -93,6 +123,52 @@ mod tests {
         high[0] = 0x80; // becomes 0x00 once the top bit is cleared
         assert_eq!(shape_serial(high), None);
         assert_eq!(shape_serial([0u8; 16]), None);
+    }
+
+    #[test]
+    fn format_characters_are_found_at_the_edge_of_every_range() {
+        for (first, last) in [
+            (0xAD, 0xAD),
+            (0x600, 0x605),
+            (0x61C, 0x61C),
+            (0x6DD, 0x6DD),
+            (0x70F, 0x70F),
+            (0x890, 0x891),
+            (0x8E2, 0x8E2),
+            (0x180E, 0x180E),
+            (0x200B, 0x200F),
+            (0x202A, 0x202E),
+            (0x2060, 0x2064),
+            (0x2066, 0x206F),
+            (0xFEFF, 0xFEFF),
+            (0xFFF9, 0xFFFB),
+            (0x110BD, 0x110BD),
+            (0x110CD, 0x110CD),
+            (0x13430, 0x1343F),
+            (0x1BCA0, 0x1BCA3),
+            (0x1D173, 0x1D17A),
+            (0xE0001, 0xE0001),
+            (0xE0020, 0xE007F),
+        ] {
+            for code in [first, last] {
+                assert!(
+                    is_format_character(char::from_u32(code).unwrap()),
+                    "{code:x}"
+                );
+            }
+        }
+        for plain in [
+            'a',
+            ' ',
+            'é',
+            '李',
+            '\u{200a}',
+            '\u{2065}',
+            '\u{fefe}',
+            '\u{e0000}',
+        ] {
+            assert!(!is_format_character(plain), "{plain:?}");
+        }
     }
 
     #[test]

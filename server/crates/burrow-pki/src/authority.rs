@@ -134,6 +134,8 @@ impl NewCa {
 pub struct Authority {
     cert_pem: String,
     cert_der: Vec<u8>,
+    /// No certificate it issues may outlive this.
+    not_after: OffsetDateTime,
     issuer: Issuer<'static, KeyPair>,
 }
 
@@ -145,7 +147,7 @@ impl Authority {
     /// Fails when either file is not valid, the certificate is not a CA, or the key is not its key.
     pub fn from_pem(cert_pem: &str, key_pem: &str) -> Result<Self, PkiError> {
         let invalid = |why: &str| PkiError::InvalidCa(why.to_owned());
-        let cert_der = pem_contents(cert_pem, "CERTIFICATE")
+        let cert_der = single_pem_contents(cert_pem, "CERTIFICATE")
             .ok_or_else(|| invalid("not a PEM certificate"))?;
         let key = KeyPair::from_pem(key_pem).map_err(|_| invalid("not a PEM private key"))?;
         let (_, cert) =
@@ -163,10 +165,12 @@ impl Authority {
                 "the private key does not belong to the certificate",
             ));
         }
+        let not_after = cert.validity().not_after.to_datetime();
         let issuer = Issuer::from_ca_cert_pem(cert_pem, key)?;
         Ok(Self {
             cert_pem: cert_pem.to_owned(),
             cert_der,
+            not_after,
             issuer,
         })
     }
@@ -207,7 +211,7 @@ impl Authority {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let key = new_key()?;
-        let mut params = base_params("Burrow server", now(), SERVER_VALIDITY_DAYS);
+        let mut params = self.leaf_params("Burrow server", now(), SERVER_VALIDITY_DAYS)?;
         params.is_ca = IsCa::ExplicitNoCa;
         params.use_authority_key_identifier_extension = true;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
@@ -233,7 +237,7 @@ impl Authority {
         let label = sanitize_label(label)?;
         let csr = parse_csr(csr_pem)?;
         let now = now();
-        let mut params = base_params(&label, now, CLIENT_VALIDITY_DAYS);
+        let mut params = self.leaf_params(&label, now, CLIENT_VALIDITY_DAYS)?;
         params.is_ca = IsCa::ExplicitNoCa;
         params.use_authority_key_identifier_extension = true;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
@@ -255,6 +259,24 @@ impl Authority {
         })
     }
 
+    /// The parameters every issued certificate starts from: its validity ends no later than
+    /// the CA's own, and nothing is issued by a CA that has expired.
+    fn leaf_params(
+        &self,
+        common_name: &str,
+        now: OffsetDateTime,
+        valid_days: i64,
+    ) -> Result<CertificateParams, PkiError> {
+        if self.not_after <= now {
+            return Err(PkiError::InvalidCa(
+                "the CA certificate has expired".to_owned(),
+            ));
+        }
+        let mut params = base_params(common_name, now, valid_days);
+        params.not_after = params.not_after.min(self.not_after);
+        Ok(params)
+    }
+
     /// Sanity check on every issued certificate: it must verify against this CA.
     fn check_signed(&self, cert_der: &[u8]) -> Result<(), PkiError> {
         let fail =
@@ -266,10 +288,11 @@ impl Authority {
     }
 }
 
-/// The DER inside a single PEM block with the expected label.
-fn pem_contents(text: &str, label: &str) -> Option<Vec<u8>> {
-    let (_, block) = x509_parser::pem::parse_x509_pem(text.as_bytes()).ok()?;
-    (block.label == label).then_some(block.contents)
+/// The DER inside a text that is exactly one PEM block with the expected label: another
+/// label, or anything but whitespace after the block, is refused.
+fn single_pem_contents(text: &str, label: &str) -> Option<Vec<u8>> {
+    let (rest, block) = x509_parser::pem::parse_x509_pem(text.as_bytes()).ok()?;
+    (block.label == label && rest.iter().all(u8::is_ascii_whitespace)).then_some(block.contents)
 }
 
 fn is_dns_name(name: &str) -> bool {
@@ -286,15 +309,20 @@ fn is_dns_name(name: &str) -> bool {
         })
 }
 
-/// Parse a request, verify its self-signature and require a P-256 key.
+/// Parse a request, verify its self-signature and require a P-256 key. The request is decoded
+/// once: the DER is taken from the PEM (one block, the right label, nothing after it), and
+/// every check below is made on that same DER.
 fn parse_csr(csr_pem: &str) -> Result<ParsedCsr, PkiError> {
     let invalid = |why: &str| PkiError::InvalidCsr(why.to_owned());
+    let der = single_pem_contents(csr_pem, CSR_PEM_LABEL)
+        .ok_or_else(|| invalid("not a single PEM certificate request"))?;
     // Verifies the request's signature: a request that does not prove possession of its key is refused.
-    let params = CertificateSigningRequestParams::from_pem(csr_pem)?;
-    let der = pem_contents(csr_pem, CSR_PEM_LABEL)
-        .ok_or_else(|| invalid("not a PEM certificate request"))?;
-    let (_, request) = X509CertificationRequest::from_der(&der)
+    let params = CertificateSigningRequestParams::from_der(&der.as_slice().into())?;
+    let (rest, request) = X509CertificationRequest::from_der(&der)
         .map_err(|_| invalid("not a certificate request"))?;
+    if !rest.is_empty() {
+        return Err(invalid("data after the certificate request"));
+    }
     if request.signature_algorithm.algorithm != OID_SIG_ECDSA_WITH_SHA256 {
         return Err(PkiError::UnsupportedKey(format!(
             "signature algorithm {}",
@@ -334,12 +362,19 @@ pub fn csr_key_fingerprint(csr_pem: &str) -> Result<String, PkiError> {
 }
 
 /// Clean a device label for use as the certificate's common name: control characters are
-/// removed, the ends are trimmed and the length is capped. A label must not end up empty.
+/// removed, the ends are trimmed and the length is capped. A label must not end up empty, and
+/// must not hold Unicode format characters (zero-width or direction-override characters would
+/// make two labels look alike): those are refused, not silently dropped.
 ///
 /// # Errors
 ///
-/// Fails when nothing is left of the label.
+/// Fails when a format character is present or nothing is left of the label.
 pub fn sanitize_label(label: &str) -> Result<String, PkiError> {
+    if label.chars().any(crate::is_format_character) {
+        return Err(PkiError::InvalidName(
+            "the device label contains a format character".into(),
+        ));
+    }
     let cleaned: String = label.chars().filter(|c| !c.is_control()).collect();
     let cleaned: String = cleaned.trim().chars().take(MAX_LABEL_CHARS).collect();
     if cleaned.is_empty() {
@@ -574,9 +609,31 @@ mod tests {
         params
             .distinguished_name
             .push(DnType::CommonName, "i am the ca");
-        let issued = authority
-            .issue_client(&csr_for(&key, params), "phone")
-            .unwrap();
+        let csr = csr_for(&key, params);
+        // The request really does ask for all of it, or the assertions on the leaf below would
+        // pass for the wrong reason.
+        let csr_der = der_of(&csr);
+        let (_, request) = X509CertificationRequest::from_der(&csr_der).unwrap();
+        let asked: Vec<_> = request.requested_extensions().unwrap().collect();
+        assert!(
+            asked
+                .iter()
+                .any(|ext| matches!(ext, ParsedExtension::BasicConstraints(bc) if bc.ca)),
+            "the request must ask to be a CA: {asked:?}"
+        );
+        assert!(
+            asked.iter().any(
+                |ext| matches!(ext, ParsedExtension::ExtendedKeyUsage(eku) if eku.server_auth)
+            ),
+            "the request must ask for serverAuth: {asked:?}"
+        );
+        assert!(
+            asked
+                .iter()
+                .any(|ext| matches!(ext, ParsedExtension::SubjectAlternativeName(_))),
+            "the request must ask for names: {asked:?}"
+        );
+        let issued = authority.issue_client(&csr, "phone").unwrap();
         let (_, leaf) = X509Certificate::from_der(&issued.cert_der).unwrap();
         assert!(!leaf.basic_constraints().unwrap().unwrap().value.ca);
         let eku = leaf.extended_key_usage().unwrap().unwrap().value;
@@ -639,6 +696,124 @@ mod tests {
             authority
                 .issue_client(authority.cert_pem(), "phone")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_request_must_be_exactly_one_pem_block_with_nothing_after_it() {
+        let authority = authority();
+        let key = p256_key();
+        let csr = plain_csr(&key);
+        let other = plain_csr(&p256_key());
+        for text in [
+            format!("{csr}{other}"),
+            format!("{csr}trailing text"),
+            format!("{csr}\n\n  \n"),
+        ] {
+            let result = authority.issue_client(&text, "phone");
+            if text.trim_end() == csr.trim_end() {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(PkiError::InvalidCsr(_))), "{text:?}");
+                assert!(csr_key_fingerprint(&text).is_err());
+            }
+        }
+        // A well-formed block of another kind is refused by its label, before any parsing.
+        let wrong_label = ::pem::encode(&::pem::Pem::new("CERTIFICATE", der_of(&csr)));
+        assert!(matches!(
+            authority.issue_client(&wrong_label, "phone"),
+            Err(PkiError::InvalidCsr(_))
+        ));
+        // Bytes after the DER structure, inside the block, are refused too.
+        let mut padded = der_of(&csr);
+        padded.extend_from_slice(&[0, 0, 0]);
+        let padded = ::pem::encode(&::pem::Pem::new("CERTIFICATE REQUEST", padded));
+        assert!(authority.issue_client(&padded, "phone").is_err());
+        assert!(csr_key_fingerprint(&padded).is_err());
+    }
+
+    /// A CA that is valid for `days` only.
+    fn short_lived_authority(days: i64) -> Authority {
+        let key = new_key().unwrap();
+        let mut params = base_params("Short CA", now(), days);
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let cert = params.self_signed(&key).unwrap();
+        Authority::from_pem(&cert.pem(), &key.serialize_pem()).unwrap()
+    }
+
+    fn not_after_of(der: &[u8]) -> i64 {
+        X509Certificate::from_der(der)
+            .unwrap()
+            .1
+            .validity()
+            .not_after
+            .timestamp()
+    }
+
+    #[test]
+    fn no_certificate_outlives_the_ca_that_issued_it() {
+        let authority = short_lived_authority(30);
+        let ca_end = not_after_of(&der_of(authority.cert_pem()));
+        let client = authority
+            .issue_client(&plain_csr(&p256_key()), "phone")
+            .unwrap();
+        assert_eq!(client.expires_at, ca_end, "the registry mirrors the clamp");
+        assert_eq!(not_after_of(&client.cert_der), ca_end);
+        let server = authority.issue_server(&["localhost".into()]).unwrap();
+        assert_eq!(not_after_of(&der_of(&server.cert_pem)), ca_end);
+        // With a long-lived CA the usual validity applies.
+        let long = self::authority();
+        let issued = long.issue_client(&plain_csr(&p256_key()), "phone").unwrap();
+        assert_eq!(issued.expires_at - issued.issued_at, 365 * 86_400);
+    }
+
+    #[test]
+    fn an_expired_ca_issues_nothing() {
+        let authority = short_lived_authority(-1);
+        let err = authority
+            .issue_client(&plain_csr(&p256_key()), "phone")
+            .unwrap_err();
+        assert!(matches!(err, PkiError::InvalidCa(_)), "{err}");
+        let err = authority.issue_server(&["localhost".into()]).err().unwrap();
+        assert!(matches!(err, PkiError::InvalidCa(_)), "{err}");
+    }
+
+    #[test]
+    fn a_certificate_pem_with_anything_after_it_is_not_a_ca() {
+        let ca = NewCa::create().unwrap();
+        let other = NewCa::create().unwrap();
+        for text in [
+            format!("{}{}", ca.cert_pem, other.cert_pem),
+            format!("{}garbage", ca.cert_pem),
+        ] {
+            assert!(Authority::from_pem(&text, &ca.key_pem).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn labels_with_format_characters_are_refused_not_cleaned() {
+        for label in [
+            "a\u{200b}b",
+            "\u{202e}phone",
+            "phone\u{feff}",
+            "ph\u{ad}one",
+            "a\u{2066}b",
+        ] {
+            assert!(
+                matches!(sanitize_label(label), Err(PkiError::InvalidName(_))),
+                "{label:?}"
+            );
+            let authority = authority();
+            assert!(
+                authority
+                    .issue_client(&plain_csr(&p256_key()), label)
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            sanitize_label("Téléphone de 李雷").unwrap(),
+            "Téléphone de 李雷"
         );
     }
 
