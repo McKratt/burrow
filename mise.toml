@@ -1,7 +1,7 @@
 [tools]
 "aqua:taiki-e/cargo-llvm-cov" = "latest"
 cargo-deny = "latest"
-rust = "latest"
+rust = { version = "latest", components = ["llvm-tools"] }
 swift = "latest"
 swiftlint = "latest"
 
