@@ -26,6 +26,8 @@ use rustls::{
 };
 use tokio::{sync::oneshot, task::JoinHandle};
 
+pub mod admin_env;
+
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
@@ -256,17 +258,7 @@ impl Fixture {
     }
 
     pub async fn start(&self) -> RunningServer {
-        let server = Server::bind(&self.config).await.expect("server starts");
-        let addr = server.local_addr();
-        let (shutdown, stop) = oneshot::channel::<()>();
-        let task = tokio::spawn(server.run(async move {
-            let _ = stop.await;
-        }));
-        RunningServer {
-            addr,
-            shutdown: Some(shutdown),
-            task,
-        }
+        start_server(&self.config).await
     }
 
     /// Write the fixture's configuration as a TOML file listening on `listen`, as an admin would.
@@ -284,6 +276,21 @@ impl Fixture {
     /// A client configuration that trusts this fixture's CA, TLS 1.3 only.
     pub fn client_config(&self, identity: Option<&Identity>) -> ClientConfig {
         client_config(&self.ca.cert, identity, &[&rustls::version::TLS13])
+    }
+}
+
+/// Start a server on the given configuration, as `serve` does, and keep it running in the background.
+pub async fn start_server(config: &Config) -> RunningServer {
+    let server = Server::bind(config).await.expect("server starts");
+    let addr = server.local_addr();
+    let (shutdown, stop) = oneshot::channel::<()>();
+    let task = tokio::spawn(server.run(async move {
+        let _ = stop.await;
+    }));
+    RunningServer {
+        addr,
+        shutdown: Some(shutdown),
+        task,
     }
 }
 

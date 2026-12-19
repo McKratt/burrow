@@ -1,5 +1,6 @@
 //! Burrow server: an mTLS-only photo sync target.
 
+pub mod admin;
 pub mod app;
 pub mod cli;
 pub mod config;

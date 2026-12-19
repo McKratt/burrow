@@ -46,13 +46,15 @@ pub struct Server {
 }
 
 impl Server {
-    /// Open the registry (applying migrations), load the certificates and bind the listener.
+    /// Open the existing registry (applying pending migrations), load the certificates and bind
+    /// the listener. A missing registry is an error: only `init` creates one.
     ///
     /// # Errors
     ///
     /// Fails when the registry, a certificate or key, or the listen address is unusable.
     pub async fn bind(config: &Config) -> Result<Self, BoxError> {
         let registry = Registry::new(config.database.clone());
+        registry.require_existing()?;
         registry.migrate()?;
         let tls = server_config(config, registry.clone())?;
         let listener = TcpListener::bind(config.listen).await?;

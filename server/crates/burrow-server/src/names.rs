@@ -76,6 +76,12 @@ fn is_reserved_windows_name(name: &str) -> bool {
     RESERVED_BASE_NAMES.contains(&upper.as_str()) || numbered("COM") || numbered("LPT")
 }
 
+/// The stored form of a user name: Unicode NFC, so the same name typed two ways is stored once.
+#[must_use]
+pub fn normalize_name(name: &str) -> String {
+    name.nfc().collect()
+}
+
 /// The form of a name used to decide whether two names are "the same user": normalized to NFC
 /// and case-folded, so `Alice` and `alice`, or `é` written two ways, cannot both exist (they
 /// would share a folder on case-insensitive or normalizing filesystems).
@@ -173,6 +179,12 @@ mod tests {
         // 33 two-byte characters are 66 bytes.
         assert!(rejected(&"é".repeat(33)));
         assert!(!rejected(&"é".repeat(32)));
+    }
+
+    #[test]
+    fn names_are_stored_in_nfc() {
+        assert_eq!(normalize_name("cafe\u{301}"), "caf\u{e9}");
+        assert_eq!(normalize_name("Alice"), "Alice");
     }
 
     #[test]

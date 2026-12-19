@@ -13,7 +13,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use rusqlite_migration::{M, Migrations};
 
 /// Longest a handshake-time lookup may wait for a busy database. The lookup
@@ -44,6 +44,67 @@ fn migrations() -> Migrations<'static> {
         ),
         // Migration 2 (photo storage): CREATE TABLE photos(user_id, sha256, ...).
     ])
+}
+
+/// A user as stored in the registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserRecord {
+    pub id: i64,
+    pub name: String,
+    pub share_path: String,
+    pub disabled_at: Option<i64>,
+}
+
+/// A device as stored in the registry, with the name of its user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceRecord {
+    pub fingerprint: String,
+    pub user_name: String,
+    pub label: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Debug)]
+pub enum AddUserError {
+    /// The caller's check refused the new user.
+    Rejected(String),
+    /// The step that runs with the new id failed, so nothing was kept.
+    Finish(io::Error),
+    Registry(RegistryError),
+}
+
+impl fmt::Display for AddUserError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(why) => f.write_str(why),
+            Self::Finish(err) => write!(f, "cannot set up the share: {err}"),
+            Self::Registry(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for AddUserError {}
+
+impl<E: Into<RegistryError>> From<E> for AddUserError {
+    fn from(err: E) -> Self {
+        Self::Registry(err.into())
+    }
+}
+
+fn users_in(conn: &Connection) -> Result<Vec<UserRecord>, RegistryError> {
+    let mut statement =
+        conn.prepare("SELECT id, name, share_path, disabled_at FROM users ORDER BY id")?;
+    let rows = statement.query_map([], |row| {
+        Ok(UserRecord {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            share_path: row.get(2)?,
+            disabled_at: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 #[derive(Debug)]
@@ -192,8 +253,102 @@ impl Registry {
         Ok(())
     }
 
+    /// Fail unless the registry file exists: only `init` may create it.
+    ///
+    /// # Errors
+    ///
+    /// Fails, with a hint to run `init`, when the file is missing.
+    pub fn require_existing(&self) -> Result<(), RegistryError> {
+        match fs::metadata(&self.path) {
+            Ok(meta) if meta.is_file() => Ok(()),
+            Ok(_) => Err(RegistryError::Io(io::Error::other(format!(
+                "{} is not a file",
+                self.path.display()
+            )))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                Err(RegistryError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "registry {} does not exist; run `burrow-server init --config <file>` first",
+                        self.path.display()
+                    ),
+                )))
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// All users, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub fn list_users(&self) -> Result<Vec<UserRecord>, RegistryError> {
+        users_in(&self.writer()?)
+    }
+
+    /// All devices (or those of one user), oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub fn list_devices(&self, user_id: Option<i64>) -> Result<Vec<DeviceRecord>, RegistryError> {
+        let conn = self.writer()?;
+        let mut statement = conn.prepare(
+            "SELECT d.fingerprint, u.name, d.label, d.issued_at, d.expires_at, d.revoked_at
+             FROM devices d JOIN users u ON u.id = d.user_id
+             WHERE ?1 IS NULL OR d.user_id = ?1
+             ORDER BY d.issued_at, d.fingerprint",
+        )?;
+        let rows = statement.query_map(params![user_id], |row| {
+            Ok(DeviceRecord {
+                fingerprint: row.get(0)?,
+                user_name: row.get(1)?,
+                label: row.get(2)?,
+                issued_at: row.get(3)?,
+                expires_at: row.get(4)?,
+                revoked_at: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Add a user in one transaction. `check` sees the existing users and may refuse;
+    /// `finish` runs once the row is inserted and receives the new id; the row is only
+    /// committed if it succeeds. Nothing is left behind when either step fails.
+    ///
+    /// # Errors
+    ///
+    /// [`AddUserError::Rejected`] when `check` refuses, [`AddUserError::Finish`] when
+    /// `finish` fails, and [`AddUserError::Registry`] on a database error.
+    pub fn add_user(
+        &self,
+        name: &str,
+        share_path: &str,
+        check: impl FnOnce(&[UserRecord]) -> Result<(), String>,
+        finish: impl FnOnce(i64) -> io::Result<()>,
+    ) -> Result<i64, AddUserError> {
+        let mut conn = self.writer()?;
+        // Immediate: the check and the insert see the same users even with two admins at once.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check(&users_in(&tx)?).map_err(AddUserError::Rejected)?;
+        tx.execute(
+            "INSERT INTO users(name, share_path) VALUES (?1, ?2)",
+            params![name, share_path],
+        )?;
+        let id = tx.last_insert_rowid();
+        // Dropping the transaction on failure rolls the row back.
+        finish(id).map_err(AddUserError::Finish)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Read-write connection to an existing registry; it never creates the file (see `migrate`).
     fn writer(&self) -> Result<Connection, RegistryError> {
-        let conn = Connection::open(&self.path)?;
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         Ok(conn)
@@ -283,16 +438,17 @@ impl Registry {
     }
 
     /// Revoke a device; takes effect on the next handshake and the next request.
+    /// Returns whether the device exists (an already revoked one keeps its first revocation time).
     ///
     /// # Errors
     ///
     /// Fails on a database error.
-    pub fn revoke_device(&self, fingerprint: &str, at: i64) -> Result<(), RegistryError> {
-        self.writer()?.execute(
-            "UPDATE devices SET revoked_at = ?2 WHERE fingerprint = ?1 AND revoked_at IS NULL",
+    pub fn revoke_device(&self, fingerprint: &str, at: i64) -> Result<bool, RegistryError> {
+        let changed = self.writer()?.execute(
+            "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?2) WHERE fingerprint = ?1",
             params![fingerprint, at],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     /// Disable a user, which disables all of its devices at once.
@@ -585,6 +741,164 @@ mod tests {
         let err = registry.migrate().unwrap_err();
         assert!(matches!(err, RegistryError::Migration(_)), "{err}");
         assert!(err.to_string().contains("migration error"), "{err}");
+    }
+
+    #[test]
+    fn administration_never_creates_a_missing_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().join("registry.sqlite"));
+        assert!(registry.require_existing().is_err());
+        assert!(registry.list_users().is_err());
+        assert!(registry.insert_user("alice", "/a").is_err());
+        assert!(registry.revoke_device("aa11", NOW).is_err());
+        assert!(!dir.path().join("registry.sqlite").exists());
+        let message = registry.require_existing().unwrap_err().to_string();
+        assert!(message.contains("init"), "{message}");
+    }
+
+    #[test]
+    fn an_existing_registry_passes_the_existence_check() {
+        let (_dir, registry) = fresh();
+        registry.require_existing().unwrap();
+    }
+
+    #[test]
+    fn users_and_devices_are_listed_in_order() {
+        let (_dir, registry) = fresh();
+        let alice = with_device(&registry, "aa11");
+        let bob = registry.insert_user("bob", "/srv/bob").unwrap();
+        registry
+            .insert_device("bb22", bob, "tablet", NOW, NOW + 5)
+            .unwrap();
+        registry.disable_user(bob, NOW + 1).unwrap();
+        registry.revoke_device("aa11", NOW + 2).unwrap();
+
+        let users = registry.list_users().unwrap();
+        assert_eq!(users.len(), 2);
+        assert_eq!(
+            (
+                users[0].id,
+                users[0].name.as_str(),
+                users[0].share_path.as_str()
+            ),
+            (alice, "alice", "/srv/alice")
+        );
+        assert_eq!(users[0].disabled_at, None);
+        assert_eq!(users[1].disabled_at, Some(NOW + 1));
+
+        let all = registry.list_devices(None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].fingerprint, "aa11");
+        assert_eq!(
+            (all[0].user_name.as_str(), all[0].label.as_str()),
+            ("alice", "phone")
+        );
+        assert_eq!(
+            (all[0].issued_at, all[0].expires_at, all[0].revoked_at),
+            (NOW - 10, NOW + 100, Some(NOW + 2))
+        );
+        let bobs = registry.list_devices(Some(bob)).unwrap();
+        assert_eq!(bobs.len(), 1);
+        assert_eq!(bobs[0].fingerprint, "bb22");
+        assert!(registry.list_devices(Some(999)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn revoking_reports_whether_the_device_exists_and_keeps_the_first_revocation_time() {
+        let (_dir, registry) = fresh();
+        with_device(&registry, "aa11");
+        assert!(!registry.revoke_device("zz99", NOW).unwrap());
+        assert!(registry.revoke_device("aa11", NOW).unwrap());
+        assert!(registry.revoke_device("aa11", NOW + 50).unwrap());
+        assert_eq!(
+            registry.list_devices(None).unwrap()[0].revoked_at,
+            Some(NOW)
+        );
+    }
+
+    #[test]
+    fn add_user_inserts_after_the_check_and_the_finishing_step_succeed() {
+        let (_dir, registry) = fresh();
+        let id = registry
+            .add_user(
+                "alice",
+                "/srv/alice",
+                |existing| {
+                    assert!(existing.is_empty());
+                    Ok(())
+                },
+                |id| {
+                    assert_eq!(id, 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(registry.list_users().unwrap()[0].id, id);
+    }
+
+    #[test]
+    fn add_user_sees_existing_users_in_its_check() {
+        let (_dir, registry) = fresh();
+        registry.insert_user("alice", "/srv/alice").unwrap();
+        let err = registry
+            .add_user(
+                "bob",
+                "/srv/bob",
+                |existing| {
+                    assert_eq!(existing[0].name, "alice");
+                    Err("overlap".to_owned())
+                },
+                |_| panic!("must not run"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, AddUserError::Rejected(ref why) if why == "overlap"),
+            "{err}"
+        );
+        assert_eq!(registry.list_users().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn add_user_leaves_no_row_when_the_finishing_step_fails() {
+        let (_dir, registry) = fresh();
+        let err = registry
+            .add_user(
+                "alice",
+                "/srv/alice",
+                |_| Ok(()),
+                |_| Err(io::Error::other("marker")),
+            )
+            .unwrap_err();
+        assert!(matches!(err, AddUserError::Finish(_)), "{err}");
+        assert!(err.to_string().contains("marker"));
+        assert!(registry.list_users().unwrap().is_empty());
+    }
+
+    #[test]
+    fn add_user_refuses_a_duplicate_exact_name_without_running_the_finishing_step() {
+        let (_dir, registry) = fresh();
+        registry.insert_user("alice", "/srv/alice").unwrap();
+        let err = registry
+            .add_user(
+                "alice",
+                "/srv/other",
+                |_| Ok(()),
+                |_| panic!("must not run"),
+            )
+            .unwrap_err();
+        assert!(matches!(err, AddUserError::Registry(_)), "{err}");
+    }
+
+    #[test]
+    fn add_user_errors_describe_their_cause() {
+        let (_dir, registry) = fresh();
+        registry.insert_user("alice", "/srv/a").unwrap();
+        let rejected = AddUserError::Rejected("because".into()).to_string();
+        assert!(rejected.contains("because"));
+        let missing = Registry::new("/nonexistent-dir/x.sqlite".into())
+            .add_user("a", "/a", |_| Ok(()), |_| Ok(()))
+            .unwrap_err();
+        assert!(matches!(missing, AddUserError::Registry(_)));
     }
 
     #[test]
