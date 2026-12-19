@@ -726,6 +726,58 @@ async fn oversize_uploads_get_413_with_or_without_a_content_length_and_leave_not
 }
 
 #[tokio::test]
+async fn a_photo_of_realistic_size_is_stored_with_a_length_and_chunked() {
+    // Real photos are several MiB: the framework's default body limits must not apply.
+    let env = Env::new().await;
+    let bytes: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let hash: String = digest::digest(&digest::SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let path = format!("/v1/photos/{hash}");
+    let headers = vec![
+        ("X-Burrow-Filename".to_owned(), "big.jpg".to_owned()),
+        ("X-Burrow-Taken-At".into(), TAKEN.into()),
+    ];
+    let sized = env
+        .request(
+            &env.fx.alice,
+            "PUT",
+            path.clone(),
+            headers.clone(),
+            bytes.clone(),
+        )
+        .await;
+    assert_eq!(sized.status, 201);
+    assert_eq!(
+        std::fs::read(env.alice_share().join("2024/05/big.jpg")).unwrap(),
+        bytes
+    );
+
+    // The same bytes for another user, sent chunked.
+    let config = env.fx.client_config(Some(&env.fx.bob));
+    let addr = env.server.addr;
+    let sent = bytes.clone();
+    let chunked = blocking(move || {
+        let headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        let pieces: Vec<&[u8]> = sent.chunks(64 * 1024).collect();
+        Client::open(addr, config)
+            .send_chunked("PUT", &path, &headers, &pieces)
+            .unwrap()
+    })
+    .await;
+    assert_eq!(chunked.status, 201);
+    assert_eq!(
+        std::fs::read(env.fx.share("bob").join("2024/05/big.jpg")).unwrap(),
+        bytes
+    );
+}
+
+#[tokio::test]
 async fn have_returns_exactly_the_missing_hashes_and_enforces_its_cap() {
     let env = Env::with_limits(|l| l.max_hashes_per_have = 3).await;
     let (a, b, c) = (photo("a"), photo("b"), photo("c"));

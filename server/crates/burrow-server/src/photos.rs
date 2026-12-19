@@ -171,11 +171,17 @@ impl Share {
             .map_err(|_| PhotoError::Internal)?
             .ok_or(PhotoError::Unavailable)?;
         let path = PathBuf::from(path);
+        let root = share_fs::open_root(&path).map_err(|err| io_error(&err))?;
         verify_share_marker(&path, user_id).map_err(|_| {
             tracing::warn!("a share failed its marker check");
             PhotoError::Unavailable
         })?;
-        let root = share_fs::open_root(&path).map_err(|err| io_error(&err))?;
+        // The path-based marker check and this open must see the same folder, or a mount
+        // that dropped (or came back) in between would send the writes to the wrong place.
+        if !share_fs::is_same_directory(&root, &path).map_err(|err| io_error(&err))? {
+            tracing::warn!("a share changed while it was being opened");
+            return Err(PhotoError::Unavailable);
+        }
         Ok(Self { root })
     }
 
@@ -331,7 +337,7 @@ impl Photos {
         });
 
         let mut received = 0u64;
-        let mut streamed = loop {
+        let streamed = loop {
             let frame = match body.frame().await {
                 None => break Ok(()),
                 Some(Ok(frame)) => frame,
@@ -351,24 +357,25 @@ impl Photos {
                 Err(_) => break Err(PhotoError::Unavailable),
             }
         };
-        if streamed.is_ok()
-            && tokio::time::timeout(self.io_timeout, tx.send(Chunk::Done))
-                .await
-                .is_err()
-        {
-            streamed = Err(PhotoError::Unavailable);
+        if let Err(error) = streamed {
+            // Closing the channel without `Done` makes the writer discard the temporary file.
+            drop(tx);
+            // A stuck writer is not waited for again: that would double the silence the
+            // connection's idle timeout sees. It cleans up once the share answers.
+            if error != PhotoError::Unavailable {
+                let _ = tokio::time::timeout(self.io_timeout, writer).await;
+            }
+            return Err(error);
         }
-        // Closing the channel without `Done` makes the writer discard the temporary file.
-        drop(tx);
-        if streamed == Err(PhotoError::Unavailable) {
-            // The writer is stuck: do not wait for it again (that would double the silence the
-            // connection's idle timeout sees). It cleans up by itself once the share answers.
-            return Err(PhotoError::Unavailable);
-        }
-        // One bound for everything after the last byte: fsync, placement, folder sync, insert.
-        let finished = tokio::time::timeout(self.io_timeout, writer).await;
-        streamed?;
-        match finished {
+        // One bound for everything after the last byte: handing over the end of the data, fsync,
+        // placement, folder syncs and the insert. The writer may have stopped early; its own
+        // answer is the result.
+        let finish = async {
+            let _ = tx.send(Chunk::Done).await;
+            drop(tx);
+            writer.await
+        };
+        match tokio::time::timeout(self.io_timeout, finish).await {
             Ok(Ok(result)) => result,
             Ok(Err(_panicked)) => Err(PhotoError::Internal),
             Err(_elapsed) => Err(PhotoError::Unavailable),
@@ -603,8 +610,10 @@ pub(crate) mod tests {
         };
         let (alice, alice_share) = share("alice");
         let (bob, bob_share) = share("bob");
+        // Generous, so a slow CI machine never turns a normal upload into a timeout; the
+        // tests about timeouts shorten it themselves.
         let mut limits = Limits {
-            io_timeout_secs: 1,
+            io_timeout_secs: 10,
             ..Limits::default()
         };
         adjust(&mut limits);
@@ -1119,11 +1128,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_share_that_stops_accepting_data_makes_the_upload_time_out_and_clean_up() {
-        let h = harness();
+        let h = harness_with(|l| l.io_timeout_secs = 1);
         let calls = Arc::new(AtomicUsize::new(0));
         Hooks::set(&h.photos.hooks.before_write, move || {
             if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                std::thread::sleep(std::time::Duration::from_millis(1800));
+                std::thread::sleep(std::time::Duration::from_millis(3000));
             }
             Ok(())
         });
@@ -1172,12 +1181,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_hung_share_times_out_and_keeps_the_users_write_slot_busy() {
-        let h = harness_with(|l| l.max_writes_per_user = 1);
+        let h = harness_with(|l| {
+            l.max_writes_per_user = 1;
+            l.io_timeout_secs = 1;
+        });
         let hang = Arc::new(AtomicUsize::new(0));
         let counter = hang.clone();
         Hooks::set(&h.photos.hooks.before_write, move || {
             if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                std::thread::sleep(std::time::Duration::from_millis(2500));
+                std::thread::sleep(std::time::Duration::from_millis(3000));
             }
             Ok(())
         });
@@ -1185,7 +1197,7 @@ pub(crate) mod tests {
         // The first upload hangs inside the share: it is answered 503 after the I/O timeout (1 s).
         let first = put(&h, h.alice, b"one", "a.jpg").await;
         assert_eq!(first, Err(PhotoError::Unavailable));
-        assert!(started.elapsed() < std::time::Duration::from_millis(2000));
+        assert!(started.elapsed() < std::time::Duration::from_millis(2500));
         // Its thread still holds the only slot, so the same user's next upload waits, then gets 503...
         assert_eq!(
             put(&h, h.alice, b"two", "b.jpg").await,

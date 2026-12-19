@@ -62,6 +62,7 @@ async fn logs_never_contain_user_names_fingerprints_or_labels() {
     // the share is down. None of it may leave a name or a hash in the log.
     let photo = b"synthetic bytes for the log test".to_vec();
     let hash = burrow_pki::fingerprint(&photo);
+    let mut statuses = Vec::new();
     for (user, marker_present, name) in [
         (&fixture.alice, true, "holiday-secret-name.jpg"),
         (&fixture.alice, true, "..%2Fholiday-secret-name.jpg"),
@@ -72,20 +73,25 @@ async fn logs_never_contain_user_names_fingerprints_or_labels() {
         }
         let config = fixture.client_config(Some(user));
         let (photo, hash) = (photo.clone(), hash.clone());
-        blocking(move || {
-            let headers = [
-                ("X-Burrow-Filename", name),
-                ("X-Burrow-Taken-At", "2024-05-17T10:00:00Z"),
-            ];
-            let _ = Client::open(addr, config).send(
-                "PUT",
-                &format!("/v1/photos/{hash}"),
-                &headers,
-                &photo,
-            );
-        })
-        .await;
+        statuses.push(
+            blocking(move || {
+                let headers = [
+                    ("X-Burrow-Filename", name),
+                    ("X-Burrow-Taken-At", "2024-05-17T10:00:00Z"),
+                ];
+                Client::open(addr, config)
+                    .send("PUT", &format!("/v1/photos/{hash}"), &headers, &photo)
+                    .unwrap()
+                    .status
+            })
+            .await,
+        );
     }
+    assert_eq!(
+        statuses,
+        [201, 400, 503],
+        "the success, name and share-down paths all ran"
+    );
     server.stop();
     let _ = (&mut server.task).await;
 

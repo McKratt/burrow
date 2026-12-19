@@ -41,6 +41,14 @@ pub(crate) fn open_root(root: &Path) -> io::Result<OwnedFd> {
     Ok(openat(CWD, root, dir_flags(), Mode::empty())?)
 }
 
+/// Whether `root` (an open folder) is still the folder that `path` leads to right now.
+/// A mount that dropped and came back, or a folder swapped for another, makes this false.
+pub(crate) fn is_same_directory(root: &impl AsFd, path: &Path) -> io::Result<bool> {
+    let opened = rustix::fs::fstat(root)?;
+    let current = statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(opened.st_dev == current.st_dev && opened.st_ino == current.st_ino)
+}
+
 /// Whether the file system holding `dir` is mounted read-only.
 pub(crate) fn is_read_only(dir: &impl AsFd) -> io::Result<bool> {
     Ok(fstatvfs(dir)?.f_flag.contains(StatVfsMountFlags::RDONLY))
@@ -511,6 +519,24 @@ mod tests {
             let err = is_regular_file(&root, bad).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_folder_swapped_after_opening_is_no_longer_the_same_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().join("share");
+        std::fs::create_dir(&share).unwrap();
+        let root = open_root(&share).unwrap();
+        assert!(is_same_directory(&root, &share).unwrap());
+        // The mount drops: the opened folder moves away and an empty mount point takes its place.
+        std::fs::rename(&share, dir.path().join("moved")).unwrap();
+        std::fs::create_dir(&share).unwrap();
+        assert!(!is_same_directory(&root, &share).unwrap());
+        // A link in the path is never treated as the folder either.
+        std::fs::remove_dir(&share).unwrap();
+        symlink(dir.path().join("moved"), &share).unwrap();
+        assert!(!is_same_directory(&root, &share).unwrap());
+        assert!(is_same_directory(&root, &dir.path().join("absent")).is_err());
     }
 
     #[test]
