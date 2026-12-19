@@ -1,5 +1,11 @@
 //! Shared certificate helpers: the one device fingerprint definition and serial numbers.
 
+mod authority;
+
+pub use authority::{
+    Authority, IssuedClient, NewCa, NewServerCert, PkiError, csr_key_fingerprint, sanitize_label,
+};
+
 use aws_lc_rs::{digest, rand};
 
 /// Device fingerprint: lowercase hex SHA-256 of the certificate's DER encoding.

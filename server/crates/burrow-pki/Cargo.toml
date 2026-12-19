@@ -9,3 +9,9 @@ workspace = true
 
 [dependencies]
 aws-lc-rs.workspace = true
+rcgen.workspace = true
+time.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+pem.workspace = true
