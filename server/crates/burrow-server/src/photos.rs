@@ -1,0 +1,1303 @@
+//! Per-user photo storage: plain files on the user's share, metadata in the registry.
+//!
+//! Every operation takes the authenticated user's id and finds the share through
+//! the registry, so nothing in a request can name another user's folder. The
+//! share is verified (marker file, writable) before anything is written, and a
+//! problem there fails the request with nothing written anywhere else.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt, io,
+    os::fd::OwnedFd,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use aws_lc_rs::digest;
+use axum::{
+    body::{Body, Bytes},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use http_body_util::BodyExt;
+use rustix::io::Errno;
+use time::OffsetDateTime;
+use tokio::{
+    sync::{Semaphore, mpsc},
+    task::JoinSet,
+};
+
+use crate::{
+    config::Limits,
+    names::validate_file_name,
+    registry::{Registry, unix_now},
+    share_fs::{self, PlaceError, TempFile, hex},
+    share_marker::verify_share_marker,
+};
+
+/// Folder for photos sent without a capture date.
+const UNKNOWN_DATE_FOLDER: &str = "unknown-date";
+/// Chunks buffered between the request and the blocking writer.
+const CHUNKS_IN_FLIGHT: usize = 4;
+
+/// Why a photo request failed. Each maps to one status code and an empty body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhotoError {
+    /// Malformed hash, name, date or list; or the body does not match the hash.
+    BadRequest,
+    TooLarge,
+    /// The user's share is missing, unmounted, read-only or not answering in time.
+    Unavailable,
+    DiskFull,
+    /// Every ` (n)` name up to the limit is taken.
+    NameTaken,
+    Internal,
+}
+
+impl IntoResponse for PhotoError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::BadRequest => StatusCode::BAD_REQUEST,
+            Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::DiskFull => StatusCode::INSUFFICIENT_STORAGE,
+            Self::NameTaken => StatusCode::CONFLICT,
+            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+        .into_response()
+    }
+}
+
+impl fmt::Display for PhotoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "photo request failed: {self:?}")
+    }
+}
+
+impl std::error::Error for PhotoError {}
+
+fn io_error(err: &io::Error) -> PhotoError {
+    let full = [Errno::NOSPC, Errno::DQUOT]
+        .iter()
+        .any(|errno| err.raw_os_error() == Some(errno.raw_os_error()));
+    if full {
+        PhotoError::DiskFull
+    } else {
+        // Kind only: never a path, a name or a hash.
+        tracing::warn!(kind = ?err.kind(), "share I/O failed");
+        PhotoError::Unavailable
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutOutcome {
+    Created,
+    Existing,
+}
+
+/// `{sha256}` as a 64-character lowercase hex string.
+///
+/// # Errors
+///
+/// `BadRequest` for anything else.
+pub fn check_hash(hash: &str) -> Result<(), PhotoError> {
+    if hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(())
+    } else {
+        Err(PhotoError::BadRequest)
+    }
+}
+
+/// A validated upload request: the hash and name were checked and cannot be forged.
+pub struct Upload {
+    sha256: String,
+    file_name: String,
+    taken_at: Option<OffsetDateTime>,
+}
+
+impl Upload {
+    /// # Errors
+    ///
+    /// `BadRequest` for a bad hash or an unsafe name.
+    pub fn new(
+        sha256: &str,
+        file_name: String,
+        taken_at: Option<OffsetDateTime>,
+    ) -> Result<Self, PhotoError> {
+        check_hash(sha256)?;
+        validate_file_name(&file_name).map_err(|_| PhotoError::BadRequest)?;
+        Ok(Self {
+            sha256: sha256.to_owned(),
+            file_name,
+            taken_at,
+        })
+    }
+
+    /// `YYYY/MM` from the capture date as written by the client, else `unknown-date`.
+    fn folders(&self) -> Vec<String> {
+        match self.taken_at {
+            Some(at) => vec![
+                format!("{:04}", at.year()),
+                format!("{:02}", u8::from(at.month())),
+            ],
+            None => vec![UNKNOWN_DATE_FOLDER.to_owned()],
+        }
+    }
+}
+
+/// The photo store: validation, per-user write slots, timeouts and the storage steps.
+pub struct Photos {
+    registry: Registry,
+    max_photo_bytes: u64,
+    max_hashes: usize,
+    max_writes_per_user: usize,
+    io_timeout: Duration,
+    gates: Mutex<HashMap<i64, Arc<Semaphore>>>,
+    #[cfg(test)]
+    hooks: Arc<tests::Hooks>,
+}
+
+/// A verified, open share: nothing is read or written without one.
+struct Share {
+    root: OwnedFd,
+}
+
+impl Share {
+    /// Look the share up for `user_id`, verify its marker and open it. Fails closed.
+    fn open(registry: &Registry, user_id: i64) -> Result<Self, PhotoError> {
+        let path = registry
+            .share_path_of(user_id)
+            .map_err(|_| PhotoError::Internal)?
+            .ok_or(PhotoError::Unavailable)?;
+        let path = PathBuf::from(path);
+        verify_share_marker(&path, user_id).map_err(|_| {
+            tracing::warn!("a share failed its marker check");
+            PhotoError::Unavailable
+        })?;
+        let root = share_fs::open_root(&path).map_err(|err| io_error(&err))?;
+        Ok(Self { root })
+    }
+
+    fn open_for_writing(registry: &Registry, user_id: i64) -> Result<Self, PhotoError> {
+        let share = Self::open(registry, user_id)?;
+        if share_fs::is_read_only(&share.root).map_err(|err| io_error(&err))? {
+            tracing::warn!("a share is read-only");
+            return Err(PhotoError::Unavailable);
+        }
+        Ok(share)
+    }
+}
+
+enum Chunk {
+    Data(Bytes),
+    Done,
+}
+
+impl Photos {
+    #[must_use]
+    pub fn new(registry: Registry, limits: &Limits) -> Self {
+        Self {
+            registry,
+            max_photo_bytes: limits.max_photo_bytes,
+            max_hashes: limits.max_hashes_per_have,
+            max_writes_per_user: limits.max_writes_per_user,
+            io_timeout: limits.io_timeout(),
+            gates: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            hooks: Arc::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn max_hashes(&self) -> usize {
+        self.max_hashes
+    }
+
+    /// Run blocking storage work off the async threads, bounded by the I/O timeout.
+    /// The thread itself cannot be cancelled, so a hung share keeps its thread (and any
+    /// write slot the closure holds) until the system call returns.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, PhotoError> + Send + 'static,
+    ) -> Result<T, PhotoError> {
+        match tokio::time::timeout(self.io_timeout, tokio::task::spawn_blocking(work)).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_panicked)) => Err(PhotoError::Internal),
+            Err(_elapsed) => {
+                tracing::warn!("share I/O timed out");
+                Err(PhotoError::Unavailable)
+            }
+        }
+    }
+
+    /// Which of `hashes` the user does NOT have. A row whose file was deleted by
+    /// hand is dropped and the photo reported missing. A share that cannot be
+    /// verified is an error, never "missing", so a dropped mount cannot trigger
+    /// a mass re-upload.
+    ///
+    /// # Errors
+    ///
+    /// `BadRequest` for a bad hash, `TooLarge` for too many hashes, `Unavailable`
+    /// when the share is down.
+    pub async fn missing(
+        &self,
+        user_id: i64,
+        hashes: Vec<String>,
+    ) -> Result<Vec<String>, PhotoError> {
+        if hashes.len() > self.max_hashes {
+            return Err(PhotoError::TooLarge);
+        }
+        hashes.iter().try_for_each(|hash| check_hash(hash))?;
+        let registry = self.registry.clone();
+        self.blocking(move || {
+            let share = Share::open(&registry, user_id)?;
+            let mut seen = HashSet::new();
+            let unique: Vec<String> = hashes
+                .into_iter()
+                .filter(|hash| seen.insert(hash.clone()))
+                .collect();
+            let present = present_flags(&registry, user_id, &share, &unique)?;
+            Ok(unique
+                .into_iter()
+                .zip(present)
+                .filter_map(|(hash, here)| (!here).then_some(hash))
+                .collect())
+        })
+        .await
+    }
+
+    /// Whether the user has this photo (and its file is really there).
+    ///
+    /// # Errors
+    ///
+    /// `BadRequest` for a bad hash; `Unavailable` when the share is down.
+    pub async fn has(&self, user_id: i64, sha256: &str) -> Result<bool, PhotoError> {
+        check_hash(sha256)?;
+        let (registry, hash) = (self.registry.clone(), sha256.to_owned());
+        self.blocking(move || {
+            let share = Share::open(&registry, user_id)?;
+            Ok(present_flags(&registry, user_id, &share, &[hash])?[0])
+        })
+        .await
+    }
+
+    fn gate(&self, user_id: i64) -> Arc<Semaphore> {
+        self.gates
+            .lock()
+            .expect("the gate map is never poisoned: nothing panics while holding it")
+            .entry(user_id)
+            .or_insert_with(|| Arc::new(Semaphore::new(self.max_writes_per_user)))
+            .clone()
+    }
+
+    /// Store a photo for `user_id`, streaming `body` to the share.
+    ///
+    /// `declared_len` is only a shortcut for a refusal; the cap is enforced on the
+    /// bytes actually streamed.
+    ///
+    /// # Errors
+    ///
+    /// See [`PhotoError`]; nothing is left behind on any error.
+    pub async fn put(
+        &self,
+        user_id: i64,
+        upload: Upload,
+        declared_len: Option<u64>,
+        mut body: Body,
+    ) -> Result<PutOutcome, PhotoError> {
+        if declared_len.is_some_and(|len| len > self.max_photo_bytes) {
+            return Err(PhotoError::TooLarge);
+        }
+        if self.has(user_id, &upload.sha256).await? {
+            return Ok(PutOutcome::Existing);
+        }
+        let permit = tokio::time::timeout(self.io_timeout, self.gate(user_id).acquire_owned())
+            .await
+            .map_err(|_| PhotoError::Unavailable)?
+            .map_err(|_| PhotoError::Internal)?;
+        let (tx, rx) = mpsc::channel(CHUNKS_IN_FLIGHT);
+        let job = WriteJob {
+            registry: self.registry.clone(),
+            user_id,
+            upload,
+            #[cfg(test)]
+            hooks: self.hooks.clone(),
+        };
+        // The slot travels into the blocking thread: a write stuck on a hung mount keeps it.
+        let writer = tokio::task::spawn_blocking(move || {
+            let _slot = permit;
+            write_photo(&job, rx)
+        });
+
+        let mut received = 0u64;
+        let mut streamed = loop {
+            let frame = match body.frame().await {
+                None => break Ok(()),
+                Some(Ok(frame)) => frame,
+                Some(Err(_)) => break Err(PhotoError::BadRequest),
+            };
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            received += data.len() as u64;
+            if received > self.max_photo_bytes {
+                break Err(PhotoError::TooLarge);
+            }
+            match tokio::time::timeout(self.io_timeout, tx.send(Chunk::Data(data))).await {
+                Ok(Ok(())) => {}
+                // The writer stopped early; its own error is the answer.
+                Ok(Err(_)) => break Ok(()),
+                Err(_) => break Err(PhotoError::Unavailable),
+            }
+        };
+        if streamed.is_ok()
+            && tokio::time::timeout(self.io_timeout, tx.send(Chunk::Done))
+                .await
+                .is_err()
+        {
+            streamed = Err(PhotoError::Unavailable);
+        }
+        // Closing the channel without `Done` makes the writer discard the temporary file.
+        drop(tx);
+        if streamed == Err(PhotoError::Unavailable) {
+            // The writer is stuck: do not wait for it again (that would double the silence the
+            // connection's idle timeout sees). It cleans up by itself once the share answers.
+            return Err(PhotoError::Unavailable);
+        }
+        // One bound for everything after the last byte: fsync, placement, folder sync, insert.
+        let finished = tokio::time::timeout(self.io_timeout, writer).await;
+        streamed?;
+        match finished {
+            Ok(Ok(result)) => result,
+            Ok(Err(_panicked)) => Err(PhotoError::Internal),
+            Err(_elapsed) => Err(PhotoError::Unavailable),
+        }
+    }
+
+    /// Delete the temporary files left by a crash, share by share. Only for start-up,
+    /// before the first request. A share that fails its marker check is skipped, and
+    /// the server still starts. Returns how many files were removed.
+    pub async fn sweep_all(&self) -> usize {
+        let registry = self.registry.clone();
+        let Ok(shares) = self
+            .blocking(move || registry.all_shares().map_err(|_| PhotoError::Internal))
+            .await
+        else {
+            tracing::warn!("cannot list shares; skipping the temporary file sweep");
+            return 0;
+        };
+        let mut sweeps = JoinSet::new();
+        for (user_id, path) in shares {
+            let timeout = self.io_timeout;
+            sweeps.spawn(async move {
+                let work = tokio::task::spawn_blocking(move || {
+                    let path = PathBuf::from(path);
+                    verify_share_marker(&path, user_id).map_err(|_| ())?;
+                    share_fs::sweep_temp(&path).map_err(|_| ())
+                });
+                if let Ok(Ok(Ok(removed))) = tokio::time::timeout(timeout, work).await {
+                    removed
+                } else {
+                    tracing::warn!("a share could not be swept; skipping it");
+                    0
+                }
+            });
+        }
+        let mut removed = 0;
+        while let Some(done) = sweeps.join_next().await {
+            removed += done.unwrap_or(0);
+        }
+        tracing::info!(removed, "swept temporary upload files");
+        removed
+    }
+}
+
+/// For each hash, whether its file is really on the share. A row without a file is dropped.
+fn present_flags(
+    registry: &Registry,
+    user_id: i64,
+    share: &Share,
+    hashes: &[String],
+) -> Result<Vec<bool>, PhotoError> {
+    let paths = registry
+        .photo_paths(user_id, hashes)
+        .map_err(|_| PhotoError::Internal)?;
+    hashes
+        .iter()
+        .zip(paths)
+        .map(|(hash, path)| {
+            let Some(path) = path else { return Ok(false) };
+            if share_fs::is_regular_file(&share.root, &path).map_err(|err| io_error(&err))? {
+                return Ok(true);
+            }
+            // Deleted by hand: forget it, so the client sends it again.
+            registry
+                .delete_photo(user_id, hash, &path)
+                .map_err(|_| PhotoError::Internal)?;
+            Ok(false)
+        })
+        .collect()
+}
+
+struct WriteJob {
+    registry: Registry,
+    user_id: i64,
+    upload: Upload,
+    #[cfg(test)]
+    hooks: Arc<tests::Hooks>,
+}
+
+/// The blocking half of an upload: stream into a temporary file, check the hash, place the
+/// file without replacing anything, then record it. The row comes last, so a row never
+/// points at a file that was not placed.
+fn write_photo(
+    job: &WriteJob,
+    mut chunks: mpsc::Receiver<Chunk>,
+) -> Result<PutOutcome, PhotoError> {
+    use std::io::Write;
+
+    let (registry, user_id, upload) = (&job.registry, job.user_id, &job.upload);
+    let share = Share::open_for_writing(registry, user_id)?;
+    let mut temp = TempFile::create(&share.root).map_err(|err| io_error(&err))?;
+    let mut hasher = digest::Context::new(&digest::SHA256);
+    let mut size = 0u64;
+    loop {
+        match chunks.blocking_recv() {
+            Some(Chunk::Data(data)) => {
+                #[cfg(test)]
+                job.hooks.run(&job.hooks.before_write)?;
+                hasher.update(&data);
+                temp.file.write_all(&data).map_err(|err| io_error(&err))?;
+                size += data.len() as u64;
+            }
+            Some(Chunk::Done) => break,
+            // The client went away or was refused: the temporary file is dropped.
+            None => return Err(PhotoError::BadRequest),
+        }
+    }
+    if hex(hasher.finish().as_ref()) != upload.sha256 {
+        return Err(PhotoError::BadRequest);
+    }
+    temp.file.sync_all().map_err(|err| io_error(&err))?;
+
+    #[cfg(test)]
+    job.hooks.run(&job.hooks.before_folders)?;
+    // Every level is kept open so each can be synced: a new year folder must survive a crash too.
+    let mut chain = vec![share.root.try_clone().map_err(|err| io_error(&err))?];
+    let mut rel_path = String::new();
+    for part in upload.folders() {
+        let parent = chain.last().expect("the chain starts with the share root");
+        let next = share_fs::ensure_dir(parent, &part).map_err(|err| io_error(&err))?;
+        chain.push(next);
+        rel_path.push_str(&part);
+        rel_path.push('/');
+    }
+    let folder = chain.last().expect("the chain is never empty");
+    let placed = temp
+        .place(folder, &upload.file_name)
+        .map_err(|err| match err {
+            PlaceError::NameTaken => PhotoError::NameTaken,
+            PlaceError::Io(err) => io_error(&err),
+        })?;
+    rel_path.push_str(&placed);
+    if let Err(err) = chain.iter().rev().try_for_each(share_fs::sync_dir) {
+        let _ = share_fs::remove_file(folder, &placed);
+        return Err(io_error(&err));
+    }
+
+    #[cfg(test)]
+    let forced = job.hooks.run(&job.hooks.before_insert);
+    #[cfg(not(test))]
+    let forced = Ok(());
+    let inserted = forced.and_then(|()| {
+        registry
+            .insert_photo(
+                user_id,
+                &upload.sha256,
+                &rel_path,
+                i64::try_from(size).map_err(|_| PhotoError::Internal)?,
+                upload.taken_at.map(OffsetDateTime::unix_timestamp),
+                unix_now(),
+            )
+            .map_err(|_| PhotoError::Internal)
+    });
+    match inserted {
+        Ok(true) => Ok(PutOutcome::Created),
+        // An identical upload won the race: keep its file, drop ours.
+        Ok(false) => {
+            let _ = share_fs::remove_file(folder, &placed);
+            Ok(PutOutcome::Existing)
+        }
+        Err(err) => {
+            let _ = share_fs::remove_file(folder, &placed);
+            Err(err)
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) type Hook = Arc<dyn Fn() -> Result<(), PhotoError> + Send + Sync>;
+
+    /// Faults and pauses that real storage cannot be made to produce on demand.
+    #[derive(Default)]
+    pub(crate) struct Hooks {
+        /// Before each chunk is written (disk full, a hung share).
+        pub(crate) before_write: Mutex<Option<Hook>>,
+        /// After the hash is checked, before any folder is touched.
+        pub(crate) before_folders: Mutex<Option<Hook>>,
+        /// After the file is placed, before the row is inserted.
+        pub(crate) before_insert: Mutex<Option<Hook>>,
+    }
+
+    impl Hooks {
+        pub(crate) fn run(&self, hook: &Mutex<Option<Hook>>) -> Result<(), PhotoError> {
+            // Cloned out of the lock: a hook may block for a long time (or wait for another upload).
+            let hook = hook.lock().unwrap().clone();
+            hook.map_or(Ok(()), |hook| hook())
+        }
+
+        pub(crate) fn set(
+            hook: &Mutex<Option<Hook>>,
+            action: impl Fn() -> Result<(), PhotoError> + Send + Sync + 'static,
+        ) {
+            *hook.lock().unwrap() = Some(Arc::new(action));
+        }
+    }
+
+    // ---- storage tests that need faults or pauses only the crate can inject ----
+
+    use crate::share_marker::write_share_marker;
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        path::Path,
+        sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    struct Harness {
+        _dir: tempfile::TempDir,
+        registry: Registry,
+        photos: Arc<Photos>,
+        alice: i64,
+        bob: i64,
+        alice_share: PathBuf,
+        bob_share: PathBuf,
+    }
+
+    fn harness_with(adjust: impl FnOnce(&mut Limits)) -> Harness {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().join("registry.sqlite"));
+        registry.migrate().unwrap();
+        let share = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let id = registry.insert_user(name, path.to_str().unwrap()).unwrap();
+            write_share_marker(&path, id).unwrap();
+            (id, path)
+        };
+        let (alice, alice_share) = share("alice");
+        let (bob, bob_share) = share("bob");
+        let mut limits = Limits {
+            io_timeout_secs: 1,
+            ..Limits::default()
+        };
+        adjust(&mut limits);
+        let photos = Arc::new(Photos::new(registry.clone(), &limits));
+        Harness {
+            _dir: dir,
+            registry,
+            photos,
+            alice,
+            bob,
+            alice_share,
+            bob_share,
+        }
+    }
+
+    fn harness() -> Harness {
+        harness_with(|_| {})
+    }
+
+    fn hash_of(bytes: &[u8]) -> String {
+        hex(digest::digest(&digest::SHA256, bytes).as_ref())
+    }
+
+    fn upload_of(bytes: &[u8], name: &str) -> Upload {
+        let taken = OffsetDateTime::parse(
+            "2024-05-17T10:00:00+02:00",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        Upload::new(&hash_of(bytes), name.to_owned(), Some(taken)).unwrap()
+    }
+
+    async fn put(
+        h: &Harness,
+        user: i64,
+        bytes: &[u8],
+        name: &str,
+    ) -> Result<PutOutcome, PhotoError> {
+        h.photos
+            .put(
+                user,
+                upload_of(bytes, name),
+                None,
+                Body::from(bytes.to_vec()),
+            )
+            .await
+    }
+
+    /// Every file and link below `root` (marker excluded), as relative paths.
+    fn tree(root: &Path) -> Vec<String> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    walk(&path, root, out);
+                } else {
+                    out.push(
+                        path.strip_prefix(root)
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.retain(|p| p != ".burrow-share");
+        out.sort();
+        out
+    }
+
+    fn row_count(h: &Harness, user: i64) -> usize {
+        let conn = rusqlite::Connection::open(h._dir.path().join("registry.sqlite")).unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM photos WHERE user_id = ?1",
+            [user],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_stored_under_year_and_month_with_its_name() {
+        let h = harness();
+        assert_eq!(
+            put(&h, h.alice, b"one", "IMG 1.jpg").await,
+            Ok(PutOutcome::Created)
+        );
+        assert_eq!(tree(&h.alice_share), ["2024/05/IMG 1.jpg"]);
+        assert_eq!(
+            std::fs::read(h.alice_share.join("2024/05/IMG 1.jpg")).unwrap(),
+            b"one"
+        );
+        assert_eq!(
+            put(&h, h.alice, b"one", "other.jpg").await,
+            Ok(PutOutcome::Existing)
+        );
+        assert_eq!(tree(&h.alice_share), ["2024/05/IMG 1.jpg"]);
+    }
+
+    #[tokio::test]
+    async fn the_date_folder_follows_the_capture_date_as_written() {
+        let h = harness();
+        // 23:30 on 31 December in UTC-05:00 is already the next year in UTC; the client's local date wins.
+        let at = OffsetDateTime::parse(
+            "2023-12-31T23:30:00-05:00",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let bytes = b"late";
+        let up = Upload::new(&hash_of(bytes), "a.jpg".into(), Some(at)).unwrap();
+        h.photos
+            .put(h.alice, up, None, Body::from(bytes.to_vec()))
+            .await
+            .unwrap();
+        let none = Upload::new(&hash_of(b"nodate"), "b.jpg".into(), None).unwrap();
+        h.photos
+            .put(h.alice, none, None, Body::from(b"nodate".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(
+            tree(&h.alice_share),
+            ["2023/12/a.jpg", "unknown-date/b.jpg"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_same_photo_uploaded_at_the_same_moment_leaves_one_file_and_one_row() {
+        let h = harness();
+        // Both uploads are held after hashing until the other one arrives, so both place a
+        // file before either inserts its row: the loser must remove its own file.
+        let barrier = Arc::new(Barrier::new(2));
+        let gate = barrier.clone();
+        Hooks::set(&h.photos.hooks.before_folders, move || {
+            gate.wait();
+            Ok(())
+        });
+        let (a, b) = tokio::join!(
+            put(&h, h.alice, b"same", "x.jpg"),
+            put(&h, h.alice, b"same", "y.jpg"),
+        );
+        let mut outcomes = [a.unwrap(), b.unwrap()];
+        outcomes.sort_by_key(|o| *o == PutOutcome::Existing);
+        assert_eq!(outcomes, [PutOutcome::Created, PutOutcome::Existing]);
+        assert_eq!(tree(&h.alice_share).len(), 1, "{:?}", tree(&h.alice_share));
+        assert_eq!(row_count(&h, h.alice), 1);
+        let kept = tree(&h.alice_share).remove(0);
+        let recorded = h
+            .registry
+            .photo_paths(h.alice, &[hash_of(b"same")])
+            .unwrap()[0]
+            .clone()
+            .unwrap();
+        assert_eq!(
+            recorded, kept,
+            "the row must point at the file that is left"
+        );
+    }
+
+    #[tokio::test]
+    async fn different_photos_with_the_same_name_uploaded_together_both_survive() {
+        let h = harness();
+        let barrier = Arc::new(Barrier::new(2));
+        let gate = barrier.clone();
+        Hooks::set(&h.photos.hooks.before_folders, move || {
+            gate.wait();
+            Ok(())
+        });
+        let (a, b) = tokio::join!(
+            put(&h, h.alice, b"first", "same.jpg"),
+            put(&h, h.alice, b"second", "same.jpg"),
+        );
+        assert_eq!((a, b), (Ok(PutOutcome::Created), Ok(PutOutcome::Created)));
+        assert_eq!(
+            tree(&h.alice_share),
+            ["2024/05/same (2).jpg", "2024/05/same.jpg"]
+        );
+        let mut contents: Vec<Vec<u8>> = tree(&h.alice_share)
+            .iter()
+            .map(|p| std::fs::read(h.alice_share.join(p)).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(contents, [b"first".to_vec(), b"second".to_vec()]);
+        assert_eq!(row_count(&h, h.alice), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failure_between_placing_and_recording_leaves_no_row_and_no_file() {
+        let h = harness();
+        Hooks::set(&h.photos.hooks.before_insert, || Err(PhotoError::Internal));
+        assert_eq!(
+            put(&h, h.alice, b"data", "x.jpg").await,
+            Err(PhotoError::Internal)
+        );
+        assert_eq!(row_count(&h, h.alice), 0);
+        assert!(
+            tree(&h.alice_share).is_empty(),
+            "{:?}",
+            tree(&h.alice_share)
+        );
+        // Once storage works again the retry succeeds under the original name.
+        *h.photos.hooks.before_insert.lock().unwrap() = None;
+        assert_eq!(
+            put(&h, h.alice, b"data", "x.jpg").await,
+            Ok(PutOutcome::Created)
+        );
+        assert_eq!(tree(&h.alice_share), ["2024/05/x.jpg"]);
+    }
+
+    #[tokio::test]
+    async fn disk_full_is_507_and_leaves_no_temporary_file() {
+        let h = harness();
+        Hooks::set(&h.photos.hooks.before_write, || {
+            Err(io_error(&io::Error::from_raw_os_error(
+                Errno::NOSPC.raw_os_error(),
+            )))
+        });
+        assert_eq!(
+            put(&h, h.alice, b"data", "x.jpg").await,
+            Err(PhotoError::DiskFull)
+        );
+        assert!(
+            tree(&h.alice_share).is_empty(),
+            "{:?}",
+            tree(&h.alice_share)
+        );
+        assert_eq!(row_count(&h, h.alice), 0);
+    }
+
+    #[test]
+    fn out_of_space_errors_map_to_disk_full_and_everything_else_to_unavailable() {
+        for errno in [Errno::NOSPC, Errno::DQUOT] {
+            assert_eq!(
+                io_error(&io::Error::from_raw_os_error(errno.raw_os_error())),
+                PhotoError::DiskFull
+            );
+        }
+        for errno in [
+            Errno::ROFS,
+            Errno::IO,
+            Errno::XDEV,
+            Errno::LOOP,
+            Errno::ACCESS,
+        ] {
+            assert_eq!(
+                io_error(&io::Error::from_raw_os_error(errno.raw_os_error())),
+                PhotoError::Unavailable
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_swapped_for_a_link_between_hashing_and_placing_is_not_followed() {
+        let h = harness();
+        let outside = tempfile::tempdir().unwrap();
+        let share = h.alice_share.clone();
+        let target = outside.path().to_owned();
+        // The year folder is a real one when the upload starts and a link by the time files are placed.
+        std::fs::create_dir_all(share.join("2024/05")).unwrap();
+        Hooks::set(&h.photos.hooks.before_folders, move || {
+            std::fs::rename(share.join("2024"), share.join("moved")).unwrap();
+            symlink(&target, share.join("2024")).unwrap();
+            Ok(())
+        });
+        let result = put(&h, h.alice, b"data", "x.jpg").await;
+        assert_eq!(result, Err(PhotoError::Unavailable));
+        assert!(
+            std::fs::read_dir(outside.path()).unwrap().next().is_none(),
+            "a write went through the link"
+        );
+        assert_eq!(row_count(&h, h.alice), 0);
+        assert!(!tree(&h.alice_share).iter().any(|p| p.ends_with("x.jpg")));
+    }
+
+    #[tokio::test]
+    async fn links_in_the_way_are_never_followed() {
+        for link_at in ["2024", "2024/05", ".burrow-tmp"] {
+            let h = harness();
+            let outside = tempfile::tempdir().unwrap();
+            let link = h.alice_share.join(link_at);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(outside.path(), &link).unwrap();
+            assert_eq!(
+                put(&h, h.alice, b"data", "x.jpg").await,
+                Err(PhotoError::Unavailable),
+                "{link_at}"
+            );
+            assert!(
+                std::fs::read_dir(outside.path()).unwrap().next().is_none(),
+                "{link_at}: write went through"
+            );
+            assert_eq!(row_count(&h, h.alice), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_with_the_photos_name_is_never_replaced_or_followed() {
+        let h = harness();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        std::fs::create_dir_all(h.alice_share.join("2024/05")).unwrap();
+        symlink(&victim, h.alice_share.join("2024/05/x.jpg")).unwrap();
+        assert_eq!(
+            put(&h, h.alice, b"data", "x.jpg").await,
+            Ok(PutOutcome::Created)
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert_eq!(
+            std::fs::read(h.alice_share.join("2024/05/x (2).jpg")).unwrap(),
+            b"data"
+        );
+        // A link is not a photo: it does not count as the stored file.
+        symlink(&victim, h.alice_share.join("2024/05/ghost.jpg")).unwrap();
+        let ghost = hash_of(b"ghost");
+        h.registry
+            .insert_photo(h.alice, &ghost, "2024/05/ghost.jpg", 1, None, 0)
+            .unwrap();
+        assert!(!h.photos.has(h.alice, &ghost).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_missing_wrong_or_unmounted_marker_fails_closed_and_writes_nothing() {
+        for case in ["missing", "wrong", "unmounted"] {
+            let h = harness();
+            let marker = h.alice_share.join(".burrow-share");
+            match case {
+                "missing" => std::fs::remove_file(&marker).unwrap(),
+                "wrong" => std::fs::write(&marker, h.bob.to_string()).unwrap(),
+                _ => {
+                    std::fs::remove_dir_all(&h.alice_share).unwrap();
+                    std::fs::create_dir(&h.alice_share).unwrap(); // the empty mount point
+                }
+            }
+            assert_eq!(
+                put(&h, h.alice, b"data", "x.jpg").await,
+                Err(PhotoError::Unavailable),
+                "{case}"
+            );
+            assert_eq!(
+                h.photos.has(h.alice, &hash_of(b"data")).await,
+                Err(PhotoError::Unavailable)
+            );
+            assert_eq!(
+                h.photos.missing(h.alice, vec![hash_of(b"data")]).await,
+                Err(PhotoError::Unavailable)
+            );
+            let entries: Vec<_> = std::fs::read_dir(&h.alice_share)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(
+                entries.iter().all(|n| n == ".burrow-share"),
+                "{case}: {entries:?}"
+            );
+            // Another user is not affected.
+            assert_eq!(
+                put(&h, h.bob, b"data", "x.jpg").await,
+                Ok(PutOutcome::Created)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_down_share_never_drops_rows_so_a_remount_loses_nothing() {
+        let h = harness();
+        put(&h, h.alice, b"data", "x.jpg").await.unwrap();
+        let marker = h.alice_share.join(".burrow-share");
+        let kept = std::fs::read(&marker).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(
+            h.photos.has(h.alice, &hash_of(b"data")).await,
+            Err(PhotoError::Unavailable)
+        );
+        assert_eq!(row_count(&h, h.alice), 1);
+        std::fs::write(&marker, kept).unwrap();
+        assert_eq!(h.photos.has(h.alice, &hash_of(b"data")).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn a_missing_user_or_share_row_is_unavailable() {
+        let h = harness();
+        assert_eq!(
+            h.photos.has(999, &hash_of(b"x")).await,
+            Err(PhotoError::Unavailable)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_only_share_is_unavailable_and_nothing_is_created() {
+        if rustix::process::geteuid().is_root() {
+            return; // root ignores permission bits
+        }
+        let h = harness();
+        std::fs::set_permissions(&h.alice_share, std::fs::Permissions::from_mode(0o550)).unwrap();
+        let result = put(&h, h.alice, b"data", "x.jpg").await;
+        std::fs::set_permissions(&h.alice_share, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(result, Err(PhotoError::Unavailable));
+        assert!(tree(&h.alice_share).is_empty());
+        assert!(!h.alice_share.join(".burrow-tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn a_hash_mismatch_is_refused_and_cleaned_up() {
+        let h = harness();
+        let up = Upload::new(&hash_of(b"expected"), "x.jpg".into(), None).unwrap();
+        let result = h
+            .photos
+            .put(h.alice, up, None, Body::from(b"different".to_vec()))
+            .await;
+        assert_eq!(result, Err(PhotoError::BadRequest));
+        assert!(tree(&h.alice_share).is_empty());
+        assert_eq!(row_count(&h, h.alice), 0);
+    }
+
+    #[tokio::test]
+    async fn an_oversize_stream_is_refused_whatever_it_declares_and_cleaned_up() {
+        let h = harness_with(|l| l.max_photo_bytes = 10);
+        let big = vec![7u8; 11];
+        let up = Upload::new(&hash_of(&big), "x.jpg".into(), None).unwrap();
+        // Lying about the length: the streamed bytes are what counts.
+        let result = h
+            .photos
+            .put(h.alice, up, Some(3), Body::from(big.clone()))
+            .await;
+        assert_eq!(result, Err(PhotoError::TooLarge));
+        assert!(tree(&h.alice_share).is_empty());
+        let up = Upload::new(&hash_of(&big), "x.jpg".into(), None).unwrap();
+        assert_eq!(
+            h.photos.put(h.alice, up, Some(11), Body::empty()).await,
+            Err(PhotoError::TooLarge)
+        );
+        // Exactly at the cap is fine.
+        let exact = vec![7u8; 10];
+        let up = Upload::new(&hash_of(&exact), "x.jpg".into(), None).unwrap();
+        assert_eq!(
+            h.photos.put(h.alice, up, Some(10), Body::from(exact)).await,
+            Ok(PutOutcome::Created)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_that_fails_midway_leaves_nothing() {
+        let h = harness();
+        let stream = Body::new(BrokenBody(false));
+        let up = Upload::new(&hash_of(b"abc"), "x.jpg".into(), None).unwrap();
+        let result = h.photos.put(h.alice, up, None, stream).await;
+        assert_eq!(result, Err(PhotoError::BadRequest));
+        assert!(tree(&h.alice_share).is_empty());
+    }
+
+    /// A body that yields some bytes and then a transport error.
+    struct BrokenBody(bool);
+
+    impl axum::body::HttpBody for BrokenBody {
+        type Data = Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, io::Error>>> {
+            let reset = std::mem::replace(&mut self.0, true);
+            std::task::Poll::Ready(Some(if reset {
+                Err(io::Error::other("connection reset"))
+            } else {
+                Ok(hyper::body::Frame::data(Bytes::from_static(b"ab")))
+            }))
+        }
+    }
+
+    /// A body of `count` chunks of 1 KiB, to keep the writer busy across many messages.
+    struct ManyChunks(usize);
+
+    impl axum::body::HttpBody for ManyChunks {
+        type Data = Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, io::Error>>> {
+            std::task::Poll::Ready((self.0 > 0).then(|| {
+                self.0 -= 1;
+                Ok(hyper::body::Frame::data(Bytes::from(vec![1u8; 1024])))
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_fails_early_ends_a_long_upload_with_its_own_error() {
+        let h = harness();
+        Hooks::set(&h.photos.hooks.before_write, || {
+            Err(io_error(&io::Error::from_raw_os_error(
+                Errno::NOSPC.raw_os_error(),
+            )))
+        });
+        let up = Upload::new(&hash_of(b"whatever"), "x.jpg".into(), None).unwrap();
+        let result = h
+            .photos
+            .put(h.alice, up, None, Body::new(ManyChunks(200)))
+            .await;
+        assert_eq!(result, Err(PhotoError::DiskFull));
+        assert!(tree(&h.alice_share).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_share_that_stops_accepting_data_makes_the_upload_time_out_and_clean_up() {
+        let h = harness();
+        let calls = Arc::new(AtomicUsize::new(0));
+        Hooks::set(&h.photos.hooks.before_write, move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1800));
+            }
+            Ok(())
+        });
+        let up = Upload::new(&hash_of(b"whatever"), "x.jpg".into(), None).unwrap();
+        let started = std::time::Instant::now();
+        let result = h
+            .photos
+            .put(h.alice, up, None, Body::new(ManyChunks(200)))
+            .await;
+        assert_eq!(result, Err(PhotoError::Unavailable));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1700),
+            "{:?}",
+            started.elapsed()
+        );
+        // Once the stuck write returns, the writer sees the closed channel and drops its temporary file.
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        assert!(
+            tree(&h.alice_share).is_empty(),
+            "{:?}",
+            tree(&h.alice_share)
+        );
+    }
+
+    #[tokio::test]
+    async fn running_out_of_numbered_names_is_a_conflict_and_leaves_nothing() {
+        let h = harness();
+        let folder = h.alice_share.join("2024/05");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("x.jpg"), b"").unwrap();
+        for n in 2..=crate::names::MAX_SUFFIX {
+            std::fs::write(folder.join(crate::names::with_suffix("x.jpg", n)), b"").unwrap();
+        }
+        assert_eq!(
+            put(&h, h.alice, b"data", "x.jpg").await,
+            Err(PhotoError::NameTaken)
+        );
+        assert_eq!(row_count(&h, h.alice), 0);
+        assert_eq!(
+            std::fs::read_dir(h.alice_share.join(".burrow-tmp"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hung_share_times_out_and_keeps_the_users_write_slot_busy() {
+        let h = harness_with(|l| l.max_writes_per_user = 1);
+        let hang = Arc::new(AtomicUsize::new(0));
+        let counter = hang.clone();
+        Hooks::set(&h.photos.hooks.before_write, move || {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+            }
+            Ok(())
+        });
+        let started = std::time::Instant::now();
+        // The first upload hangs inside the share: it is answered 503 after the I/O timeout (1 s).
+        let first = put(&h, h.alice, b"one", "a.jpg").await;
+        assert_eq!(first, Err(PhotoError::Unavailable));
+        assert!(started.elapsed() < std::time::Duration::from_millis(2000));
+        // Its thread still holds the only slot, so the same user's next upload waits, then gets 503...
+        assert_eq!(
+            put(&h, h.alice, b"two", "b.jpg").await,
+            Err(PhotoError::Unavailable)
+        );
+        // ...while another user is unaffected.
+        assert_eq!(
+            put(&h, h.bob, b"two", "b.jpg").await,
+            Ok(PutOutcome::Created)
+        );
+        // When the stuck call returns it finishes the job (the client was told 503 and will
+        // retry, which then finds the photo present) and the slot is released.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(
+            put(&h, h.alice, b"one", "a.jpg").await,
+            Ok(PutOutcome::Existing)
+        );
+        assert_eq!(
+            put(&h, h.alice, b"three", "c.jpg").await,
+            Ok(PutOutcome::Created)
+        );
+        assert_eq!(tree(&h.alice_share), ["2024/05/a.jpg", "2024/05/c.jpg"]);
+    }
+
+    #[tokio::test]
+    async fn the_startup_sweep_removes_leftovers_only_from_verified_shares() {
+        let h = harness();
+        for share in [&h.alice_share, &h.bob_share] {
+            let tmp = share.join(".burrow-tmp");
+            std::fs::create_dir(&tmp).unwrap();
+            std::fs::write(tmp.join("left-over"), b"x").unwrap();
+            std::fs::create_dir(tmp.join("subdir")).unwrap();
+            std::fs::write(tmp.join("subdir/kept"), b"x").unwrap();
+        }
+        std::fs::remove_file(h.bob_share.join(".burrow-share")).unwrap(); // bob's mount is down
+        assert_eq!(h.photos.sweep_all().await, 1);
+        assert_eq!(tree(&h.alice_share), [".burrow-tmp/subdir/kept"]);
+        assert_eq!(
+            tree(&h.bob_share),
+            [".burrow-tmp/left-over", ".burrow-tmp/subdir/kept"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sweep_survives_an_unreadable_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos = Photos::new(
+            Registry::new(dir.path().join("absent.sqlite")),
+            &Limits::default(),
+        );
+        assert_eq!(photos.sweep_all().await, 0);
+    }
+
+    #[tokio::test]
+    async fn present_checks_are_scoped_to_the_user() {
+        let h = harness();
+        put(&h, h.alice, b"data", "x.jpg").await.unwrap();
+        assert_eq!(h.photos.has(h.alice, &hash_of(b"data")).await, Ok(true));
+        assert_eq!(h.photos.has(h.bob, &hash_of(b"data")).await, Ok(false));
+        assert_eq!(
+            h.photos.missing(h.bob, vec![hash_of(b"data")]).await,
+            Ok(vec![hash_of(b"data")])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_have_list_is_capped_validated_and_deduplicated() {
+        let h = harness_with(|l| l.max_hashes_per_have = 2);
+        let (a, b, c) = (hash_of(b"a"), hash_of(b"b"), hash_of(b"c"));
+        assert_eq!(
+            h.photos.missing(h.alice, vec![a.clone(), a.clone()]).await,
+            Ok(vec![a.clone()])
+        );
+        assert_eq!(
+            h.photos.missing(h.alice, vec![a, b, c]).await,
+            Err(PhotoError::TooLarge)
+        );
+        assert_eq!(
+            h.photos.missing(h.alice, vec!["nope".into()]).await,
+            Err(PhotoError::BadRequest)
+        );
+        assert_eq!(h.photos.max_hashes(), 2);
+    }
+
+    #[test]
+    fn errors_map_to_their_status_codes() {
+        for (error, status) in [
+            (PhotoError::BadRequest, 400),
+            (PhotoError::TooLarge, 413),
+            (PhotoError::Unavailable, 503),
+            (PhotoError::DiskFull, 507),
+            (PhotoError::NameTaken, 409),
+            (PhotoError::Internal, 500),
+        ] {
+            assert_eq!(error.into_response().status().as_u16(), status);
+            assert!(error.to_string().contains("photo request failed"));
+        }
+    }
+
+    #[test]
+    fn hashes_must_be_64_lowercase_hex_digits() {
+        assert!(check_hash(&"a".repeat(64)).is_ok());
+        for bad in [
+            "",
+            "abc",
+            &"a".repeat(63),
+            &"a".repeat(65),
+            &"A".repeat(64),
+            &"g".repeat(64),
+            &format!("{}/", "a".repeat(63)),
+        ] {
+            assert_eq!(check_hash(bad), Err(PhotoError::BadRequest), "{bad:?}");
+        }
+    }
+}
