@@ -7,13 +7,18 @@ use std::{
     fmt, fs,
     io::{self, Read, Write},
     os::fd::{AsFd, OwnedFd},
-    path::Path,
 };
 
+#[cfg(test)]
+use std::path::Path;
+
+#[cfg(test)]
 use crate::share_fs::open_root;
 
+#[cfg(test)]
+use rustix::fs::CWD;
 use rustix::{
-    fs::{AtFlags, CWD, Mode, OFlags, fchmod, openat, unlinkat},
+    fs::{AtFlags, Mode, OFlags, fchmod, openat, unlinkat},
     io::Errno,
 };
 
@@ -48,12 +53,14 @@ impl std::error::Error for MarkerError {}
 
 /// Create the marker for `user_id` in the share folder at `share_root`, which must be a
 /// folder, not a link. Never overwrites: an existing marker is an error. See
-/// [`write_share_marker_at`].
+/// [`write_share_marker_at`]. Tests only: production code never reaches a share by path
+/// twice, so a path-based check cannot creep back in.
 ///
 /// # Errors
 ///
 /// Fails with `AlreadyExists` when a marker (or anything else of that name) is there,
 /// and with the underlying error when the file cannot be created or written.
+#[cfg(test)]
 pub fn write_share_marker(share_root: &Path, user_id: i64) -> io::Result<()> {
     write_share_marker_at(&open_root(share_root)?, user_id)
 }
@@ -97,12 +104,13 @@ pub fn remove_share_marker_at(root: &impl AsFd) -> io::Result<()> {
 }
 
 /// Check that the share root at `share_root` holds the marker of `user_id`. The marker is
-/// never reached through a symlink. This follows the path, so it is for the admin commands;
-/// the server uses [`verify_share_marker_at`] on a folder it has already opened.
+/// never reached through a symlink. This follows the path, which is why it exists for tests
+/// only: production code uses [`verify_share_marker_at`] on a folder it has already opened.
 ///
 /// # Errors
 ///
 /// [`MarkerError::Missing`], [`MarkerError::Mismatch`] or an I/O error.
+#[cfg(test)]
 pub fn verify_share_marker(share_root: &Path, user_id: i64) -> Result<(), MarkerError> {
     let fd = openat(
         CWD,

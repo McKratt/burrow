@@ -3,6 +3,7 @@
 #![allow(dead_code)] // each test binary uses a different subset
 
 use std::{
+    fs::File,
     io::{self, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream},
     path::PathBuf,
@@ -66,9 +67,18 @@ pub fn add_user_with_share(registry: &Registry, base: &std::path::Path, name: &s
             name,
             path.to_str().unwrap(),
             |_| Ok(()),
-            |id| burrow_server::share_marker::write_share_marker(&path, id),
+            |id| burrow_server::share_marker::write_share_marker_at(&File::open(&path)?, id),
         )
         .unwrap()
+}
+
+/// Check the marker of the share folder at `path` through an open handle to it.
+pub fn verify_marker(
+    path: &std::path::Path,
+    user_id: i64,
+) -> Result<(), burrow_server::share_marker::MarkerError> {
+    let folder = File::open(path).map_err(burrow_server::share_marker::MarkerError::Io)?;
+    burrow_server::share_marker::verify_share_marker_at(&folder, user_id)
 }
 
 /// A certificate with its private key, as a device or the server would hold it.

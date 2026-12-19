@@ -58,11 +58,25 @@ pub struct Limits {
     /// Photo uploads one user may write at once; further uploads wait for a slot, then
     /// get a 503. Default 4.
     pub max_writes_per_user: usize,
-    /// Seconds one blocking storage step (a write, an fsync, a folder listing) may take
-    /// before the request is answered with 503. Must be below `idle_timeout_secs`,
-    /// because a handler that stays silent for longer is cut. Default 30.
+    /// Seconds one phase of a storage request (waiting for a slot, a read, a write, an
+    /// fsync) may take before the request is answered with 503. An upload can stay silent
+    /// for three such phases in a row, so `3 * io_timeout_secs + 5` must be below
+    /// `idle_timeout_secs`, or the client would see a reset instead of the 503. Default 10.
     pub io_timeout_secs: u64,
+    /// Blocking operations on one user's share at once (reads and writes, hung ones included);
+    /// extra requests wait, then get a 503. Default 8.
+    pub max_share_ops_per_user: usize,
+    /// Blocking operations on all shares at once, so a hung mount can never exhaust the
+    /// thread pool the registry check also uses. At most 256 (half the pool). Default 64.
+    pub max_share_ops: usize,
 }
+
+/// Silence an upload can add up to, in units of `io_timeout_secs` (see that key).
+const SILENT_IO_PHASES: u64 = 3;
+/// Seconds of slack on top of the silent phases: scheduling and the registry check.
+const IDLE_MARGIN_SECS: u64 = 5;
+/// Tokio's blocking pool holds 512 threads; share I/O may use at most half of them.
+const MAX_SHARE_OPS_LIMIT: usize = 256;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -75,7 +89,9 @@ impl Default for Limits {
             max_connections_per_device: 8,
             max_hashes_per_have: 1000,
             max_writes_per_user: 4,
-            io_timeout_secs: 30,
+            io_timeout_secs: 10,
+            max_share_ops_per_user: 8,
+            max_share_ops: 64,
         }
     }
 }
@@ -118,16 +134,29 @@ impl Limits {
             ("max_hashes_per_have", self.max_hashes_per_have == 0),
             ("max_writes_per_user", self.max_writes_per_user == 0),
             ("io_timeout_secs", self.io_timeout_secs == 0),
+            ("max_share_ops_per_user", self.max_share_ops_per_user == 0),
+            ("max_share_ops", self.max_share_ops == 0),
         ];
         if let Some((key, _)) = checks.iter().find(|(_, zero)| *zero) {
             return Err(ConfigError::Invalid(format!(
                 "limits.{key} must be greater than 0"
             )));
         }
-        if self.io_timeout_secs >= self.idle_timeout_secs {
-            return Err(ConfigError::Invalid(
-                "limits.io_timeout_secs must be less than limits.idle_timeout_secs".into(),
-            ));
+        if self
+            .io_timeout_secs
+            .saturating_mul(SILENT_IO_PHASES)
+            .saturating_add(IDLE_MARGIN_SECS)
+            >= self.idle_timeout_secs
+        {
+            return Err(ConfigError::Invalid(format!(
+                "limits.io_timeout_secs: {SILENT_IO_PHASES} * io_timeout_secs + {IDLE_MARGIN_SECS} \
+                 must be less than limits.idle_timeout_secs"
+            )));
+        }
+        if self.max_share_ops > MAX_SHARE_OPS_LIMIT {
+            return Err(ConfigError::Invalid(format!(
+                "limits.max_share_ops must be at most {MAX_SHARE_OPS_LIMIT}"
+            )));
         }
         Ok(())
     }
@@ -229,7 +258,9 @@ mod tests {
         assert_eq!(cfg.limits.max_connections_per_device, 8);
         assert_eq!(cfg.limits.max_hashes_per_have, 1000);
         assert_eq!(cfg.limits.max_writes_per_user, 4);
-        assert_eq!(cfg.limits.io_timeout_secs, 30);
+        assert_eq!(cfg.limits.io_timeout_secs, 10);
+        assert_eq!(cfg.limits.max_share_ops_per_user, 8);
+        assert_eq!(cfg.limits.max_share_ops, 64);
         assert_eq!(cfg.storage_root, std::path::PathBuf::from("/srv/burrow"));
     }
 
@@ -244,11 +275,13 @@ mod tests {
             max_connections = 2
             handshake_timeout_secs = 3
             header_read_timeout_secs = 4
-            idle_timeout_secs = 6
+            idle_timeout_secs = 20
             max_connections_per_device = 7
             max_hashes_per_have = 5
             max_writes_per_user = 3
             io_timeout_secs = 2
+            max_share_ops_per_user = 5
+            max_share_ops = 9
             "#
         );
         let cfg = Config::parse(&text).unwrap();
@@ -258,11 +291,13 @@ mod tests {
         assert_eq!(cfg.limits.max_connections, 2);
         assert_eq!(cfg.limits.handshake_timeout_secs, 3);
         assert_eq!(cfg.limits.header_read_timeout_secs, 4);
-        assert_eq!(cfg.limits.idle_timeout_secs, 6);
+        assert_eq!(cfg.limits.idle_timeout_secs, 20);
         assert_eq!(cfg.limits.max_connections_per_device, 7);
         assert_eq!(cfg.limits.max_hashes_per_have, 5);
         assert_eq!(cfg.limits.max_writes_per_user, 3);
         assert_eq!(cfg.limits.io_timeout(), Duration::from_secs(2));
+        assert_eq!(cfg.limits.max_share_ops_per_user, 5);
+        assert_eq!(cfg.limits.max_share_ops, 9);
     }
 
     #[test]
@@ -300,6 +335,8 @@ mod tests {
             "max_hashes_per_have",
             "max_writes_per_user",
             "io_timeout_secs",
+            "max_share_ops_per_user",
+            "max_share_ops",
         ] {
             let err = Config::parse(&format!("{MINIMAL}\n[limits]\n{key} = 0\n")).unwrap_err();
             assert!(err.to_string().contains(key), "{key}: {err}");
@@ -307,16 +344,30 @@ mod tests {
     }
 
     #[test]
-    fn the_io_timeout_must_stay_below_the_idle_timeout() {
-        for (io, idle) in [(60, 60), (61, 60)] {
-            let text = format!(
+    fn the_idle_timeout_must_cover_three_io_timeouts_and_the_margin() {
+        // An upload can stay silent for up to three io timeouts in a row (the pre-write
+        // phase, the hand-over of the last chunk and the finish), plus scheduling slack.
+        let parse = |io: u64, idle: u64| {
+            Config::parse(&format!(
                 "{MINIMAL}\n[limits]\nio_timeout_secs = {io}\nidle_timeout_secs = {idle}\n"
-            );
-            let err = Config::parse(&text).unwrap_err();
+            ))
+        };
+        for (io, idle) in [(10, 35), (10, 30), (20, 60), (59, 60), (60, 60), (61, 60)] {
+            let err = parse(io, idle).unwrap_err();
             assert!(err.to_string().contains("io_timeout_secs"), "{err}");
         }
-        let ok = format!("{MINIMAL}\n[limits]\nio_timeout_secs = 59\nidle_timeout_secs = 60\n");
-        assert!(Config::parse(&ok).is_ok());
+        assert!(parse(10, 36).is_ok());
+        assert!(parse(1, 9).is_ok());
+        assert!(parse(1, 8).is_err());
+    }
+
+    #[test]
+    fn the_global_share_cap_stays_well_below_the_blocking_pool() {
+        let parse =
+            |ops: u64| Config::parse(&format!("{MINIMAL}\n[limits]\nmax_share_ops = {ops}\n"));
+        assert!(parse(256).is_ok());
+        let err = parse(257).unwrap_err();
+        assert!(err.to_string().contains("max_share_ops"), "{err}");
     }
 
     #[test]

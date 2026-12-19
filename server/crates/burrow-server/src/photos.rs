@@ -4,6 +4,12 @@
 //! the registry, so nothing in a request can name another user's folder. The
 //! share is verified (marker file, writable) before anything is written, and a
 //! problem there fails the request with nothing written anywhere else.
+//!
+//! Every blocking access to a share, read or write, holds a slot of its user and a slot
+//! of the whole server for as long as its thread runs. A hung mount can therefore keep
+//! at most those threads busy: further requests get a 503 after the I/O timeout without
+//! another thread being started, and the registry check on every request never queues
+//! behind share I/O.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -24,8 +30,9 @@ use http_body_util::BodyExt;
 use rustix::io::Errno;
 use time::OffsetDateTime;
 use tokio::{
-    sync::{Semaphore, mpsc},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
+    time::{Instant, timeout, timeout_at},
 };
 
 use crate::{
@@ -146,16 +153,36 @@ impl Upload {
     }
 }
 
-/// The photo store: validation, per-user write slots, timeouts and the storage steps.
+/// Faults and pauses injected by the unit tests; nothing in production builds.
+#[cfg(test)]
+type Hooks = Arc<tests::Hooks>;
+#[cfg(not(test))]
+#[derive(Clone, Default)]
+struct Hooks;
+
+/// The slots of one user: concurrent uploads, and concurrent blocking share operations.
+struct UserSlots {
+    writes: Arc<Semaphore>,
+    ops: Arc<Semaphore>,
+}
+
+/// What a blocking share operation holds until its thread really ends.
+struct OpSlots {
+    _user: OwnedSemaphorePermit,
+    _global: OwnedSemaphorePermit,
+}
+
+/// The photo store: validation, per-user slots, timeouts and the storage steps.
 pub struct Photos {
     registry: Registry,
     max_photo_bytes: u64,
     max_hashes: usize,
     max_writes_per_user: usize,
+    max_share_ops_per_user: usize,
     io_timeout: Duration,
-    gates: Mutex<HashMap<i64, Arc<Semaphore>>>,
-    #[cfg(test)]
-    hooks: Arc<tests::Hooks>,
+    users: Mutex<HashMap<i64, Arc<UserSlots>>>,
+    share_ops: Arc<Semaphore>,
+    hooks: Hooks,
 }
 
 /// A verified, open share: nothing is read or written without one.
@@ -167,8 +194,12 @@ struct Share {
 /// the marker of `user_id`. The handle is the only way the folder is reached afterwards, so
 /// a folder swapped in behind the path after this point can neither pass the check for the
 /// wrong user nor receive a write.
-fn open_verified(path: &Path, user_id: i64) -> Result<OwnedFd, PhotoError> {
+fn open_verified(path: &Path, user_id: i64, hooks: &Hooks) -> Result<OwnedFd, PhotoError> {
     let root = share_fs::open_root(path).map_err(|err| io_error(&err))?;
+    #[cfg(test)]
+    hooks.pause(&hooks.after_open, user_id);
+    #[cfg(not(test))]
+    let _ = hooks;
     verify_share_marker_at(&root, user_id).map_err(|_| {
         tracing::warn!("a share failed its marker check");
         PhotoError::Unavailable
@@ -178,18 +209,22 @@ fn open_verified(path: &Path, user_id: i64) -> Result<OwnedFd, PhotoError> {
 
 impl Share {
     /// Look the share up for `user_id`, verify its marker and open it. Fails closed.
-    fn open(registry: &Registry, user_id: i64) -> Result<Self, PhotoError> {
+    fn open(registry: &Registry, user_id: i64, hooks: &Hooks) -> Result<Self, PhotoError> {
         let path = registry
             .share_path_of(user_id)
             .map_err(|_| PhotoError::Internal)?
             .ok_or(PhotoError::Unavailable)?;
         Ok(Self {
-            root: open_verified(Path::new(&path), user_id)?,
+            root: open_verified(Path::new(&path), user_id, hooks)?,
         })
     }
 
-    fn open_for_writing(registry: &Registry, user_id: i64) -> Result<Self, PhotoError> {
-        let share = Self::open(registry, user_id)?;
+    fn open_for_writing(
+        registry: &Registry,
+        user_id: i64,
+        hooks: &Hooks,
+    ) -> Result<Self, PhotoError> {
+        let share = Self::open(registry, user_id, hooks)?;
         if share_fs::is_read_only(&share.root).map_err(|err| io_error(&err))? {
             tracing::warn!("a share is read-only");
             return Err(PhotoError::Unavailable);
@@ -211,10 +246,11 @@ impl Photos {
             max_photo_bytes: limits.max_photo_bytes,
             max_hashes: limits.max_hashes_per_have,
             max_writes_per_user: limits.max_writes_per_user,
+            max_share_ops_per_user: limits.max_share_ops_per_user,
             io_timeout: limits.io_timeout(),
-            gates: Mutex::new(HashMap::new()),
-            #[cfg(test)]
-            hooks: Arc::default(),
+            users: Mutex::new(HashMap::new()),
+            share_ops: Arc::new(Semaphore::new(limits.max_share_ops)),
+            hooks: Default::default(),
         }
     }
 
@@ -223,21 +259,64 @@ impl Photos {
         self.max_hashes
     }
 
-    /// Run blocking storage work off the async threads, bounded by the I/O timeout.
-    /// The thread itself cannot be cancelled, so a hung share keeps its thread (and any
-    /// write slot the closure holds) until the system call returns.
+    fn slots(&self, user_id: i64) -> Arc<UserSlots> {
+        self.users
+            .lock()
+            .expect("the slot map is never poisoned: nothing panics while holding it")
+            .entry(user_id)
+            .or_insert_with(|| {
+                Arc::new(UserSlots {
+                    writes: Arc::new(Semaphore::new(self.max_writes_per_user)),
+                    ops: Arc::new(Semaphore::new(self.max_share_ops_per_user)),
+                })
+            })
+            .clone()
+    }
+
+    /// One slot of the user and one of the server, for a blocking share operation.
+    async fn op_slots(&self, user_id: i64, deadline: Instant) -> Result<OpSlots, PhotoError> {
+        let acquire = |slots: Arc<Semaphore>| async move {
+            timeout_at(deadline, slots.acquire_owned())
+                .await
+                .map_err(|_| PhotoError::Unavailable)?
+                .map_err(|_| PhotoError::Internal)
+        };
+        Ok(OpSlots {
+            _user: acquire(self.slots(user_id).ops.clone()).await?,
+            _global: acquire(self.share_ops.clone()).await?,
+        })
+    }
+
+    /// Run blocking share work off the async threads, bounded by the I/O timeout, which
+    /// covers the wait for the slots too. The thread itself cannot be cancelled, so a hung
+    /// share keeps its thread, and with it the slots, until the system call returns.
     async fn blocking<T: Send + 'static>(
         &self,
+        user_id: i64,
         work: impl FnOnce() -> Result<T, PhotoError> + Send + 'static,
     ) -> Result<T, PhotoError> {
-        match tokio::time::timeout(self.io_timeout, tokio::task::spawn_blocking(work)).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_panicked)) => Err(PhotoError::Internal),
-            Err(_elapsed) => {
-                tracing::warn!("share I/O timed out");
-                Err(PhotoError::Unavailable)
-            }
-        }
+        self.blocking_until(user_id, Instant::now() + self.io_timeout, work)
+            .await
+    }
+
+    async fn blocking_until<T: Send + 'static>(
+        &self,
+        user_id: i64,
+        deadline: Instant,
+        work: impl FnOnce() -> Result<T, PhotoError> + Send + 'static,
+    ) -> Result<T, PhotoError> {
+        let run = async {
+            let slots = self.op_slots(user_id, deadline).await?;
+            let thread = tokio::task::spawn_blocking(move || {
+                let _slots = slots;
+                work()
+            });
+            thread.await.unwrap_or(Err(PhotoError::Internal))
+        };
+        timeout_at(deadline, run).await.unwrap_or_else(|_elapsed| {
+            tracing::warn!("share I/O timed out");
+            Err(PhotoError::Unavailable)
+        })
     }
 
     /// Which of `hashes` the user does NOT have. A row whose file was deleted by
@@ -259,8 +338,11 @@ impl Photos {
         }
         hashes.iter().try_for_each(|hash| check_hash(hash))?;
         let registry = self.registry.clone();
-        self.blocking(move || {
-            let share = Share::open(&registry, user_id)?;
+        let hooks = self.hooks.clone();
+        self.blocking(user_id, move || {
+            #[cfg(test)]
+            hooks.pause(&hooks.before_read, user_id);
+            let share = Share::open(&registry, user_id, &hooks)?;
             let mut seen = HashSet::new();
             let unique: Vec<String> = hashes
                 .into_iter()
@@ -282,22 +364,26 @@ impl Photos {
     ///
     /// `BadRequest` for a bad hash; `Unavailable` when the share is down.
     pub async fn has(&self, user_id: i64, sha256: &str) -> Result<bool, PhotoError> {
+        self.has_until(user_id, sha256, Instant::now() + self.io_timeout)
+            .await
+    }
+
+    async fn has_until(
+        &self,
+        user_id: i64,
+        sha256: &str,
+        deadline: Instant,
+    ) -> Result<bool, PhotoError> {
         check_hash(sha256)?;
         let (registry, hash) = (self.registry.clone(), sha256.to_owned());
-        self.blocking(move || {
-            let share = Share::open(&registry, user_id)?;
+        let hooks = self.hooks.clone();
+        self.blocking_until(user_id, deadline, move || {
+            #[cfg(test)]
+            hooks.pause(&hooks.before_read, user_id);
+            let share = Share::open(&registry, user_id, &hooks)?;
             Ok(present_flags(&registry, user_id, &share, &[hash])?[0])
         })
         .await
-    }
-
-    fn gate(&self, user_id: i64) -> Arc<Semaphore> {
-        self.gates
-            .lock()
-            .expect("the gate map is never poisoned: nothing panics while holding it")
-            .entry(user_id)
-            .or_insert_with(|| Arc::new(Semaphore::new(self.max_writes_per_user)))
-            .clone()
     }
 
     /// Store a photo for `user_id`, streaming `body` to the share.
@@ -318,24 +404,33 @@ impl Photos {
         if declared_len.is_some_and(|len| len > self.max_photo_bytes) {
             return Err(PhotoError::TooLarge);
         }
-        if self.has(user_id, &upload.sha256).await? {
+        // One bound for everything before the first byte is handled: the existence check, the
+        // wait for the write slot and the wait for the share slots.
+        let before_writing = Instant::now() + self.io_timeout;
+        if self
+            .has_until(user_id, &upload.sha256, before_writing)
+            .await?
+        {
             return Ok(PutOutcome::Existing);
         }
-        let permit = tokio::time::timeout(self.io_timeout, self.gate(user_id).acquire_owned())
-            .await
-            .map_err(|_| PhotoError::Unavailable)?
-            .map_err(|_| PhotoError::Internal)?;
+        let write_slot = timeout_at(
+            before_writing,
+            self.slots(user_id).writes.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| PhotoError::Unavailable)?
+        .map_err(|_| PhotoError::Internal)?;
+        let op_slots = self.op_slots(user_id, before_writing).await?;
         let (tx, rx) = mpsc::channel(CHUNKS_IN_FLIGHT);
         let job = WriteJob {
             registry: self.registry.clone(),
             user_id,
             upload,
-            #[cfg(test)]
             hooks: self.hooks.clone(),
         };
-        // The slot travels into the blocking thread: a write stuck on a hung mount keeps it.
+        // The slots travel into the blocking thread: a write stuck on a hung mount keeps them.
         let writer = tokio::task::spawn_blocking(move || {
-            let _slot = permit;
+            let _slots = (write_slot, op_slots);
             write_photo(&job, rx)
         });
 
@@ -353,7 +448,7 @@ impl Photos {
             if received > self.max_photo_bytes {
                 break Err(PhotoError::TooLarge);
             }
-            match tokio::time::timeout(self.io_timeout, tx.send(Chunk::Data(data))).await {
+            match timeout(self.io_timeout, tx.send(Chunk::Data(data))).await {
                 Ok(Ok(())) => {}
                 // The writer stopped early; its own error is the answer.
                 Ok(Err(_)) => break Ok(()),
@@ -366,7 +461,7 @@ impl Photos {
             // A stuck writer is not waited for again: that would double the silence the
             // connection's idle timeout sees. It cleans up once the share answers.
             if error != PhotoError::Unavailable {
-                let _ = tokio::time::timeout(self.io_timeout, writer).await;
+                let _ = timeout(self.io_timeout, writer).await;
             }
             return Err(error);
         }
@@ -378,7 +473,7 @@ impl Photos {
             drop(tx);
             writer.await
         };
-        match tokio::time::timeout(self.io_timeout, finish).await {
+        match timeout(self.io_timeout, finish).await {
             Ok(Ok(result)) => result,
             Ok(Err(_panicked)) => Err(PhotoError::Internal),
             Err(_elapsed) => Err(PhotoError::Unavailable),
@@ -390,22 +485,32 @@ impl Photos {
     /// the server still starts. Returns how many files were removed.
     pub async fn sweep_all(&self) -> usize {
         let registry = self.registry.clone();
-        let Ok(shares) = self
-            .blocking(move || registry.all_shares().map_err(|_| PhotoError::Internal))
-            .await
-        else {
+        let listing = timeout(
+            self.io_timeout,
+            tokio::task::spawn_blocking(move || registry.all_shares()),
+        )
+        .await;
+        let Ok(Ok(Ok(shares))) = listing else {
             tracing::warn!("cannot list shares; skipping the temporary file sweep");
             return 0;
         };
         let mut sweeps = JoinSet::new();
         for (user_id, path) in shares {
-            let timeout = self.io_timeout;
+            let (limit, hooks, io_timeout) =
+                (self.share_ops.clone(), self.hooks.clone(), self.io_timeout);
             sweeps.spawn(async move {
-                let work = tokio::task::spawn_blocking(move || {
-                    let root = open_verified(Path::new(&path), user_id).map_err(|_| ())?;
-                    share_fs::sweep_temp(&root).map_err(|_| ())
-                });
-                if let Ok(Ok(Ok(removed))) = tokio::time::timeout(timeout, work).await {
+                // Like every share access: under the server-wide cap, the slot kept by the thread.
+                let sweep = async {
+                    let slot = limit.acquire_owned().await.ok()?;
+                    tokio::task::spawn_blocking(move || {
+                        let _slot = slot;
+                        let root = open_verified(Path::new(&path), user_id, &hooks).ok()?;
+                        share_fs::sweep_temp(&root).ok()
+                    })
+                    .await
+                    .ok()?
+                };
+                if let Ok(Some(removed)) = timeout(io_timeout, sweep).await {
                     removed
                 } else {
                     tracing::warn!("a share could not be swept; skipping it");
@@ -453,8 +558,7 @@ struct WriteJob {
     registry: Registry,
     user_id: i64,
     upload: Upload,
-    #[cfg(test)]
-    hooks: Arc<tests::Hooks>,
+    hooks: Hooks,
 }
 
 /// The blocking half of an upload: stream into a temporary file, check the hash, place the
@@ -467,7 +571,7 @@ fn write_photo(
     use std::io::Write;
 
     let (registry, user_id, upload) = (&job.registry, job.user_id, &job.upload);
-    let share = Share::open_for_writing(registry, user_id)?;
+    let share = Share::open_for_writing(registry, user_id, &job.hooks)?;
     let mut temp = TempFile::create(&share.root).map_err(|err| io_error(&err))?;
     let mut hasher = digest::Context::new(&digest::SHA256);
     let mut size = 0u64;
@@ -550,6 +654,8 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) type Hook = Arc<dyn Fn() -> Result<(), PhotoError> + Send + Sync>;
+    /// A pause that learns which user's share it is about.
+    pub(crate) type UserHook = Arc<dyn Fn(i64) + Send + Sync>;
 
     /// Faults and pauses that real storage cannot be made to produce on demand.
     #[derive(Default)]
@@ -560,6 +666,10 @@ pub(crate) mod tests {
         pub(crate) before_folders: Mutex<Option<Hook>>,
         /// After the file is placed, before the row is inserted.
         pub(crate) before_insert: Mutex<Option<Hook>>,
+        /// At the start of every blocking read of a share (a hung mount).
+        pub(crate) before_read: Mutex<Option<UserHook>>,
+        /// Between opening a share folder and checking its marker.
+        pub(crate) after_open: Mutex<Option<UserHook>>,
     }
 
     impl Hooks {
@@ -575,19 +685,64 @@ pub(crate) mod tests {
         ) {
             *hook.lock().unwrap() = Some(Arc::new(action));
         }
+
+        pub(crate) fn pause(&self, hook: &Mutex<Option<UserHook>>, user_id: i64) {
+            let hook = hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(user_id);
+            }
+        }
+
+        fn set_for_user(
+            hook: &Mutex<Option<UserHook>>,
+            action: impl Fn(i64) + Send + Sync + 'static,
+        ) {
+            *hook.lock().unwrap() = Some(Arc::new(action));
+        }
     }
 
     // ---- storage tests that need faults or pauses only the crate can inject ----
 
-    use crate::share_marker::write_share_marker;
+    use crate::{app::DeviceFingerprint, share_marker::write_share_marker};
+    use axum::{Router, http::Request};
     use std::{
         os::unix::fs::{PermissionsExt, symlink},
         path::{Path, PathBuf},
         sync::{
-            Barrier,
+            Barrier, Condvar,
             atomic::{AtomicUsize, Ordering},
         },
+        time::Instant,
     };
+    use tower::ServiceExt;
+
+    /// A gate the test opens by hand: a hook waits on it instead of sleeping for a guessed time.
+    #[derive(Clone, Default)]
+    struct Latch(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Latch {
+        fn wait(&self) {
+            let (open, changed) = &*self.0;
+            // The long limit only keeps a failed test from hanging for ever.
+            let _ = changed
+                .wait_timeout_while(open.lock().unwrap(), Duration::from_secs(60), |open| !*open)
+                .unwrap();
+        }
+
+        fn open(&self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+
+    /// Wait until `done` holds, polling; fail after a generous deadline instead of guessing a delay.
+    async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "gave up waiting for: {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 
     struct Harness {
         _dir: tempfile::TempDir,
@@ -1172,32 +1327,32 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_share_that_stops_accepting_data_makes_the_upload_time_out_and_clean_up() {
         let h = harness_with(|l| l.io_timeout_secs = 1);
+        let latch = Latch::default();
         let calls = Arc::new(AtomicUsize::new(0));
+        let stuck = latch.clone();
         Hooks::set(&h.photos.hooks.before_write, move || {
             if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                std::thread::sleep(std::time::Duration::from_millis(3000));
+                stuck.wait();
             }
             Ok(())
         });
         let up = Upload::new(&hash_of(b"whatever"), "x.jpg".into(), None).unwrap();
-        let started = std::time::Instant::now();
+        // The answer comes while the write is still stuck: the upload does not wait for it.
         let result = h
             .photos
             .put(h.alice, up, None, Body::new(ManyChunks(200)))
             .await;
         assert_eq!(result, Err(PhotoError::Unavailable));
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(1700),
-            "{:?}",
-            started.elapsed()
+            !tree(&h.alice_share).is_empty(),
+            "the temporary file is still there while the write is stuck"
         );
         // Once the stuck write returns, the writer sees the closed channel and drops its temporary file.
-        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-        assert!(
-            tree(&h.alice_share).is_empty(),
-            "{:?}",
-            tree(&h.alice_share)
-        );
+        latch.open();
+        eventually("the temporary file is removed", || {
+            tree(&h.alice_share).is_empty()
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -1228,19 +1383,21 @@ pub(crate) mod tests {
             l.max_writes_per_user = 1;
             l.io_timeout_secs = 1;
         });
+        let latch = Latch::default();
         let hang = Arc::new(AtomicUsize::new(0));
-        let counter = hang.clone();
+        let (counter, stuck) = (hang.clone(), latch.clone());
         Hooks::set(&h.photos.hooks.before_write, move || {
             if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                std::thread::sleep(std::time::Duration::from_millis(3000));
+                stuck.wait();
             }
             Ok(())
         });
-        let started = std::time::Instant::now();
-        // The first upload hangs inside the share: it is answered 503 after the I/O timeout (1 s).
-        let first = put(&h, h.alice, b"one", "a.jpg").await;
-        assert_eq!(first, Err(PhotoError::Unavailable));
-        assert!(started.elapsed() < std::time::Duration::from_millis(2500));
+        // The first upload hangs inside the share: it is answered 503 after the I/O timeout,
+        // while the write is still stuck.
+        assert_eq!(
+            put(&h, h.alice, b"one", "a.jpg").await,
+            Err(PhotoError::Unavailable)
+        );
         // Its thread still holds the only slot, so the same user's next upload waits, then gets 503...
         assert_eq!(
             put(&h, h.alice, b"two", "b.jpg").await,
@@ -1253,16 +1410,271 @@ pub(crate) mod tests {
         );
         // When the stuck call returns it finishes the job (the client was told 503 and will
         // retry, which then finds the photo present) and the slot is released.
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert_eq!(
-            put(&h, h.alice, b"one", "a.jpg").await,
-            Ok(PutOutcome::Existing)
-        );
+        latch.open();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match put(&h, h.alice, b"one", "a.jpg").await {
+                Err(PhotoError::Unavailable) => {
+                    assert!(Instant::now() < deadline, "the slot was never released");
+                }
+                other => {
+                    assert_eq!(other, Ok(PutOutcome::Existing));
+                    break;
+                }
+            }
+        }
         assert_eq!(
             put(&h, h.alice, b"three", "c.jpg").await,
             Ok(PutOutcome::Created)
         );
         assert_eq!(tree(&h.alice_share), ["2024/05/a.jpg", "2024/05/c.jpg"]);
+    }
+
+    // ---- bounds on blocking share access ----
+
+    /// The whole application over `h`: alice's device is `aa11`, bob's is `bb22`.
+    fn app_of(h: &Harness) -> Router {
+        for (fingerprint, user) in [("aa11", h.alice), ("bb22", h.bob)] {
+            h.registry
+                .insert_device(
+                    fingerprint,
+                    user,
+                    "phone",
+                    0,
+                    crate::registry::unix_now() + 1000,
+                )
+                .unwrap();
+        }
+        crate::app::router(h.registry.clone(), h.photos.clone())
+    }
+
+    async fn call(app: &Router, device: &str, method: &str, uri: &str) -> u16 {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(DeviceFingerprint(device.to_owned()));
+        app.clone()
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+
+    /// Make every read of alice's share hang until the latch opens; returns how many reached the share.
+    fn hang_alices_reads(h: &Harness, latch: &Latch) -> Arc<AtomicUsize> {
+        let (entered, stuck, alice) = (Arc::new(AtomicUsize::new(0)), latch.clone(), h.alice);
+        let counter = entered.clone();
+        Hooks::set_for_user(&h.photos.hooks.before_read, move |user| {
+            if user == alice {
+                counter.fetch_add(1, Ordering::SeqCst);
+                stuck.wait();
+            }
+        });
+        entered
+    }
+
+    fn start_hung_heads(
+        app: &Router,
+        uri: &str,
+        count: usize,
+    ) -> Vec<tokio::task::JoinHandle<u16>> {
+        (0..count)
+            .map(|_| {
+                let (app, uri) = (app.clone(), uri.to_owned());
+                tokio::spawn(async move { call(&app, "aa11", "HEAD", &uri).await })
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn hung_reads_fill_the_users_slots_and_the_next_request_never_reaches_the_share() {
+        let h = harness_with(|l| {
+            l.io_timeout_secs = 1;
+            l.max_share_ops_per_user = 2;
+        });
+        put(&h, h.bob, b"x", "x.jpg").await.unwrap();
+        let (app, latch) = (app_of(&h), Latch::default());
+        let entered = hang_alices_reads(&h, &latch);
+        let uri = format!("/v1/photos/{}", hash_of(b"x"));
+
+        let hung = start_hung_heads(&app, &uri, 2);
+        eventually("both reads reached the share", || {
+            entered.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        for request in hung {
+            assert_eq!(request.await.unwrap(), 503);
+        }
+
+        // Both threads are still stuck in the share and keep both slots: one more request is
+        // refused after the wait for a slot, without another thread being spawned.
+        let started = Instant::now();
+        assert_eq!(call(&app, "aa11", "HEAD", &uri).await, 503);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            2,
+            "a third read got through"
+        );
+
+        // Another user is served, and so is the registry layer of the hung user.
+        let started = Instant::now();
+        assert_eq!(call(&app, "bb22", "HEAD", &uri).await, 200);
+        assert_eq!(call(&app, "aa11", "GET", "/v1/whoami").await, 200);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Once the share answers again the slots come back.
+        latch.open();
+        let alice_again = || call(&app, "aa11", "HEAD", &uri);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while alice_again().await != 404 {
+            assert!(Instant::now() < deadline, "the slots were never released");
+        }
+    }
+
+    #[tokio::test]
+    async fn hung_reads_of_one_user_up_to_the_global_cap_stop_every_share_but_not_the_registry_layer()
+     {
+        let h = harness_with(|l| {
+            l.io_timeout_secs = 1;
+            l.max_share_ops = 2;
+        });
+        put(&h, h.bob, b"x", "x.jpg").await.unwrap();
+        let (app, latch) = (app_of(&h), Latch::default());
+        let entered = hang_alices_reads(&h, &latch);
+        let uri = format!("/v1/photos/{}", hash_of(b"x"));
+
+        let hung = start_hung_heads(&app, &uri, 2);
+        eventually("both reads reached the share", || {
+            entered.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        for request in hung {
+            assert_eq!(request.await.unwrap(), 503);
+        }
+
+        // Every blocking share thread is accounted for, so bob is refused too: a hung mount
+        // cannot take more than the global cap of threads, whoever owns it.
+        assert_eq!(call(&app, "bb22", "HEAD", &uri).await, 503);
+        // The registry check needs no share slot and answers at once.
+        let started = Instant::now();
+        assert_eq!(call(&app, "bb22", "GET", "/v1/whoami").await, 200);
+        assert_eq!(call(&app, "aa11", "GET", "/v1/whoami").await, 200);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        latch.open();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while call(&app, "bb22", "HEAD", &uri).await != 200 {
+            assert!(
+                Instant::now() < deadline,
+                "the global slots were never released"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_write_keeps_a_share_slot_so_reads_of_that_user_wait_too() {
+        let h = harness_with(|l| {
+            l.io_timeout_secs = 1;
+            l.max_share_ops_per_user = 1;
+        });
+        let (app, latch) = (app_of(&h), Latch::default());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        Hooks::set_for_user(&h.photos.hooks.before_read, move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let stuck = latch.clone();
+        Hooks::set(&h.photos.hooks.before_write, move || {
+            stuck.wait();
+            Ok(())
+        });
+        assert_eq!(
+            put(&h, h.alice, b"one", "a.jpg").await,
+            Err(PhotoError::Unavailable)
+        );
+        let before = reads.load(Ordering::SeqCst);
+        let uri = format!("/v1/photos/{}", hash_of(b"one"));
+        assert_eq!(call(&app, "aa11", "HEAD", &uri).await, 503);
+        assert_eq!(reads.load(Ordering::SeqCst), before, "the read got through");
+        assert_eq!(call(&app, "bb22", "HEAD", &uri).await, 404);
+
+        latch.open();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while call(&app, "aa11", "HEAD", &uri).await == 503 {
+            assert!(Instant::now() < deadline, "the slot was never released");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_marker_check_judges_the_folder_that_was_opened_not_the_one_behind_the_path() {
+        // (case, operation, which open of alice's share the swap happens in). An upload first
+        // asks whether the photo exists (open 1), then opens the share to write (open 2).
+        let cases = [
+            ("valid has", true, "has", 1),
+            ("valid put", true, "put", 2),
+            ("invalid has", false, "has", 1),
+            ("invalid put", false, "put", 1),
+        ];
+        for (case, opened_is_valid, operation, swap_at) in cases {
+            let h = harness();
+            if !opened_is_valid {
+                std::fs::remove_file(h.alice_share.join(".burrow-share")).unwrap();
+            }
+            let (share, moved) = (h.alice_share.clone(), h._dir.path().join("moved"));
+            // The impostor that takes the path carries the opposite verdict: another user's
+            // marker when the opened folder is fine, alice's own when it is not.
+            let impostor_marker = if opened_is_valid { h.bob } else { h.alice };
+            let opens = Arc::new(AtomicUsize::new(0));
+            let alice = h.alice;
+            let swap = (share.clone(), moved.clone());
+            Hooks::set_for_user(&h.photos.hooks.after_open, move |user| {
+                if user == alice && opens.fetch_add(1, Ordering::SeqCst) + 1 == swap_at {
+                    std::fs::rename(&swap.0, &swap.1).unwrap();
+                    std::fs::create_dir(&swap.0).unwrap();
+                    std::fs::write(swap.0.join(".burrow-share"), impostor_marker.to_string())
+                        .unwrap();
+                }
+            });
+            let result = if operation == "has" {
+                h.photos.has(h.alice, &hash_of(b"data")).await.map(|here| {
+                    if here {
+                        PutOutcome::Existing
+                    } else {
+                        PutOutcome::Created
+                    }
+                })
+            } else {
+                put(&h, h.alice, b"data", "x.jpg").await
+            };
+            let entries: Vec<_> = std::fs::read_dir(&share)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(
+                entries,
+                [".burrow-share"],
+                "{case}: the impostor was touched"
+            );
+            if opened_is_valid {
+                // `has` answers "not present" (Created stands for false here).
+                assert_eq!(result, Ok(PutOutcome::Created), "{case}");
+                let wrote = operation == "put";
+                assert_eq!(
+                    moved.join("2024/05/x.jpg").exists(),
+                    wrote,
+                    "{case}: the opened folder must receive the photo"
+                );
+            } else {
+                assert_eq!(result, Err(PhotoError::Unavailable), "{case}");
+                assert!(tree(&moved).is_empty(), "{case}: {:?}", tree(&moved));
+            }
+        }
     }
 
     #[tokio::test]

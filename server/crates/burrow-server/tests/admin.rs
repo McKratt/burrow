@@ -11,7 +11,7 @@ use std::{
 use burrow_pki::fingerprint;
 use burrow_server::{
     registry::Registry,
-    share_marker::{MARKER_FILE_NAME, verify_share_marker},
+    share_marker::MARKER_FILE_NAME,
     tls::{load_certs, load_private_key},
 };
 use common::admin_env::AdminEnv;
@@ -304,7 +304,7 @@ fn a_user_gets_the_default_share_and_a_marker_with_their_id() {
         Path::new(&users[0].share_path),
         fs::canonicalize(&share).unwrap()
     );
-    verify_share_marker(&share, users[0].id).unwrap();
+    common::verify_marker(&share, users[0].id).unwrap();
     assert_eq!(mode(&share.join(MARKER_FILE_NAME)), 0o640);
 }
 
@@ -330,7 +330,7 @@ fn an_explicit_share_is_resolved_through_symlinks_and_stored_canonical() {
         Path::new(&user.share_path),
         fs::canonicalize(&real).unwrap()
     );
-    verify_share_marker(&real, user.id).unwrap();
+    common::verify_marker(&real, user.id).unwrap();
 }
 
 #[test]
