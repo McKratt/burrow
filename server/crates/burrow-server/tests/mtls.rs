@@ -6,12 +6,13 @@ mod common;
 
 use std::{
     io::{Read, Write},
-    net::TcpStream,
+    net::{SocketAddr, TcpStream},
     time::{Duration, Instant},
 };
 
 use burrow_server::config::Limits;
-use common::{Client, Fixture, FixtureOptions, Validity, blocking, client_config};
+use common::{Client, Fixture, FixtureOptions, Response, Validity, blocking, client_config};
+use rustls::ClientConfig;
 
 async fn fixture() -> (Fixture, common::RunningServer) {
     let fixture = Fixture::new(FixtureOptions::default());
@@ -599,26 +600,40 @@ async fn a_silent_authenticated_http2_connection_is_closed_after_the_idle_timeou
     assert!(started.elapsed() >= Duration::from_millis(900));
 }
 
+/// Sends a `whoami` request one byte at a time. Plain blocking code, run on a blocking thread.
+fn trickle_whoami(addr: SocketAddr, config: ClientConfig) -> (Duration, Response) {
+    let mut client = Client::open(addr, config);
+    client.handshake().unwrap();
+    let started = Instant::now();
+    let request = b"GET /v1/whoami HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let (slow, rest) = request.split_at(6);
+    for byte in slow {
+        client.send_raw(&[*byte]).unwrap();
+        std::thread::sleep(Duration::from_millis(400)); // 2.4 s in total, gaps under 1 s
+    }
+    client.send_raw(rest).unwrap();
+    (started.elapsed(), client.read_response().unwrap())
+}
+
+/// Retries `whoami` on fresh connections until one is served. Plain blocking code.
+fn whoami_status_once_served(addr: SocketAddr, config: ClientConfig) -> u16 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(response) = Client::open(addr, config.clone()).get("/v1/whoami") {
+            break response.status;
+        }
+        assert!(Instant::now() < deadline, "the freed slot never came back");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[tokio::test]
 async fn a_connection_that_keeps_trickling_data_is_not_cut_by_the_idle_timeout() {
     let fixture = Fixture::new(limits(|l| l.idle_timeout_secs = 1));
     let server = fixture.start().await;
     let config = fixture.client_config(Some(&fixture.alice));
     let addr = server.addr;
-    let (elapsed, response) = blocking(move || {
-        let mut client = Client::open(addr, config);
-        client.handshake().unwrap();
-        let started = Instant::now();
-        let request = b"GET /v1/whoami HTTP/1.1\r\nHost: localhost\r\n\r\n";
-        let (slow, rest) = request.split_at(6);
-        for byte in slow {
-            client.send_raw(&[*byte]).unwrap();
-            std::thread::sleep(Duration::from_millis(400)); // 2.4 s in total, gaps under 1 s
-        }
-        client.send_raw(rest).unwrap();
-        (started.elapsed(), client.read_response().unwrap())
-    })
-    .await;
+    let (elapsed, response) = blocking(move || trickle_whoami(addr, config)).await;
     assert!(elapsed > Duration::from_secs(2), "{elapsed:?}");
     assert_eq!(response.status, 200);
 }
@@ -665,17 +680,7 @@ async fn a_device_cannot_exceed_its_connection_cap_but_another_device_can_connec
     // Closing one of alice's connections frees a slot for a new one.
     drop(held.pop());
     let config = fixture.client_config(Some(&fixture.alice));
-    let retried = blocking(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(response) = Client::open(addr, config.clone()).get("/v1/whoami") {
-                break response.status;
-            }
-            assert!(Instant::now() < deadline, "the freed slot never came back");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    })
-    .await;
+    let retried = blocking(move || whoami_status_once_served(addr, config)).await;
     assert_eq!(retried, 200);
 }
 

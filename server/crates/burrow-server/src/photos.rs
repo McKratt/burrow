@@ -1939,6 +1939,11 @@ pub(crate) mod tests {
         assert!(tree(&h.alice_share).is_empty());
     }
 
+    /// Stands in for a slow share open. The hook runs on a blocking thread, never on the runtime.
+    fn slow_open() {
+        std::thread::sleep(Duration::from_millis(700));
+    }
+
     #[tokio::test]
     async fn the_startup_sweep_waits_for_a_slot_without_spending_the_shares_own_timeout() {
         // Two shares, one slot, and each share takes 700 ms to open: the second one only gets
@@ -1952,9 +1957,7 @@ pub(crate) mod tests {
             std::fs::create_dir(&tmp).unwrap();
             std::fs::write(tmp.join("left-over"), b"x").unwrap();
         }
-        Hooks::set_for_user(&h.photos.hooks.after_open, |_| {
-            std::thread::sleep(Duration::from_millis(700));
-        });
+        Hooks::set_for_user(&h.photos.hooks.after_open, |_| slow_open());
         assert_eq!(h.photos.sweep_all().await, 2);
         assert!(tree(&h.alice_share).is_empty() && tree(&h.bob_share).is_empty());
     }
