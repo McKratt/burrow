@@ -45,7 +45,9 @@ pub struct Limits {
     pub max_connections: usize,
     /// Seconds a TLS handshake may take before the connection is dropped. Default 10.
     pub handshake_timeout_secs: u64,
-    /// Seconds a client may take to send the headers of a request. Default 10.
+    /// Seconds a client may take to send the headers of a request. Applies to HTTP/1
+    /// connections only: HTTP/2 has no such timer here, and its idle connections are
+    /// bounded by `idle_timeout_secs`. Default 10.
     pub header_read_timeout_secs: u64,
     /// Seconds a connection may go without any traffic (in either direction) before it is
     /// closed. Any bytes moved reset it, so long transfers are never cut. Default 60.
@@ -63,9 +65,11 @@ pub struct Limits {
     /// slot. Must be below `max_share_ops`. Default 16.
     pub max_writes: usize,
     /// Seconds one phase of a storage request (waiting for a slot, a read, a write, an
-    /// fsync) may take before the request is answered with 503. An upload can stay silent
-    /// for three such phases in a row, so `3 * io_timeout_secs + 5` must be below
-    /// `idle_timeout_secs`, or the client would see a reset instead of the 503. Default 10.
+    /// fsync) may take before the request is answered with 503. A client that stays silent
+    /// this long while it sends the body is answered with 408 instead. A stalled share can
+    /// hold an upload for three such phases in a row, so `3 * io_timeout_secs + 5` must be
+    /// below `idle_timeout_secs`, or the client would see a reset instead of the 503. The
+    /// blocking write itself is not cancelled by the 503 (see `Photos::put`). Default 10.
     pub io_timeout_secs: u64,
     /// Seconds an upload may take in total, from the first byte it waits for to the last one
     /// received. `io_timeout_secs` only bounds the silence between two chunks, so without this
@@ -82,13 +86,15 @@ pub struct Limits {
     /// thread pool the registry check also uses. At most 256 (half the pool). Default 64.
     pub max_share_ops: usize,
     /// Registry lookups (one SQLite connection, so one file descriptor, each) running at
-    /// once, for requests and handshakes together; extra ones wait briefly, then are
-    /// refused with a 503 or a failed handshake. At most 128. Default 16.
+    /// once, for requests and handshakes together. A request waits up to 250 ms for a free
+    /// slot, then gets a 503. A handshake never waits: with no free slot its connection is
+    /// refused at once, and the device retries. At most 128. Default 16.
     pub max_registry_lookups: usize,
     /// Registry lookups one device (certificate fingerprint) may have running at once, so a
     /// single device flooding requests or handshakes cannot take every `max_registry_lookups`
-    /// slot and starve the others. A device over its cap is refused at once (503, or a failed
-    /// handshake) without waiting. Must be less than `max_registry_lookups`. Default 4.
+    /// slot and starve the others. A request over the cap queues behind its own device's
+    /// lookups only, for up to 250 ms, then gets a 503. A handshake over the cap is refused at
+    /// once, without waiting. Must be less than `max_registry_lookups`. Default 4.
     pub max_registry_lookups_per_device: usize,
 }
 

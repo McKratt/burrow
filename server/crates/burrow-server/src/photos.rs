@@ -63,6 +63,7 @@ pub enum PhotoError {
     DiskFull,
     /// Every ` (n)` name up to the limit is taken.
     NameTaken,
+    /// A bug or a panicked worker; never a registry outage (that is `Unavailable`).
     Internal,
 }
 
@@ -101,6 +102,14 @@ fn io_error(err: &io::Error) -> PhotoError {
         tracing::warn!(kind = ?err.kind(), "share I/O failed");
         PhotoError::Unavailable
     }
+}
+
+/// A registry that cannot answer or record is an outage, like in the request layer: 503
+/// (the client retries later) and the request is still refused. No detail is logged, as a
+/// database error can carry a path.
+fn registry_unavailable() -> PhotoError {
+    tracing::warn!("registry query failed");
+    PhotoError::Unavailable
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,7 +236,7 @@ impl Share {
     fn open(registry: &Registry, user_id: i64, hooks: &Hooks) -> Result<Self, PhotoError> {
         let path = registry
             .share_path_of(user_id)
-            .map_err(|_| PhotoError::Internal)?
+            .map_err(|_| registry_unavailable())?
             .ok_or(PhotoError::Unavailable)?;
         Ok(Self {
             root: open_verified(Path::new(&path), user_id, hooks)?,
@@ -418,7 +427,11 @@ impl Photos {
     ///
     /// # Errors
     ///
-    /// See [`PhotoError`]; nothing is left behind on any error.
+    /// See [`PhotoError`]. An error leaves nothing behind, with one exception: a share
+    /// that stops answering makes the request time out with `Unavailable` while the blocking
+    /// write is still stuck. The client has its 503 by then, but the write is not cancelled
+    /// (a thread cannot be): when the share answers again it may still place the file and
+    /// record the row, so a retry can find the photo present.
     pub async fn put(
         &self,
         user_id: i64,
@@ -584,7 +597,7 @@ fn present_flags(
 ) -> Result<Vec<bool>, PhotoError> {
     let paths = registry
         .photo_paths(user_id, hashes)
-        .map_err(|_| PhotoError::Internal)?;
+        .map_err(|_| registry_unavailable())?;
     hashes
         .iter()
         .zip(paths)
@@ -596,7 +609,7 @@ fn present_flags(
             // Deleted by hand: forget it, so the client sends it again.
             registry
                 .delete_photo(user_id, hash, &path)
-                .map_err(|_| PhotoError::Internal)?;
+                .map_err(|_| registry_unavailable())?;
             Ok(false)
         })
         .collect()
@@ -695,7 +708,7 @@ fn write_photo(
                     upload.taken_at.map(OffsetDateTime::unix_timestamp),
                     unix_now(),
                 )
-                .map_err(|_| PhotoError::Internal)
+                .map_err(|_| registry_unavailable())
         });
     match inserted {
         Ok(true) => Ok(PutOutcome::Created),
@@ -1745,6 +1758,68 @@ pub(crate) mod tests {
             tree(&h.alice_share).is_empty(),
             "{:?}",
             tree(&h.alice_share)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_is_gone_is_unavailable_never_an_internal_error() {
+        // The registry layer answers 503 for an outage, so the photo routes must too (still
+        // refusing: fail closed). Each call below asks the registry for the user's share.
+        let h = harness();
+        let registry_file = h._dir.path().join("registry.sqlite");
+        std::fs::rename(&registry_file, registry_file.with_extension("gone")).unwrap();
+        assert_eq!(
+            h.photos.has(h.alice, &hash_of(b"data")).await,
+            Err(PhotoError::Unavailable)
+        );
+        assert_eq!(
+            h.photos.missing(h.alice, vec![hash_of(b"data")]).await,
+            Err(PhotoError::Unavailable)
+        );
+        assert_eq!(
+            put(&h, h.alice, b"data", "x.jpg").await,
+            Err(PhotoError::Unavailable)
+        );
+    }
+
+    /// Make the registry readable but not writable, so lookups still work and writes fail.
+    fn make_registry_read_only(h: &Harness) {
+        use std::os::unix::fs::PermissionsExt;
+        let file = h._dir.path().join("registry.sqlite");
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o400)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_refuses_writes_makes_a_recording_failure_unavailable() {
+        let h = harness();
+        let registry_file = h._dir.path().join("registry.sqlite");
+        Hooks::set(&h.photos.hooks.before_insert, move || {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&registry_file, std::fs::Permissions::from_mode(0o400))
+                .unwrap();
+            Ok(())
+        });
+        assert_eq!(
+            put(&h, h.alice, b"data", "x.jpg").await,
+            Err(PhotoError::Unavailable)
+        );
+        assert_eq!(row_count(&h, h.alice), 0);
+        assert!(
+            tree(&h.alice_share).is_empty(),
+            "{:?}",
+            tree(&h.alice_share)
+        );
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_vanished_photo_that_the_registry_cannot_record_is_unavailable() {
+        let h = harness();
+        put(&h, h.alice, b"data", "x.jpg").await.unwrap();
+        std::fs::remove_file(h.alice_share.join("2024/05/x.jpg")).unwrap();
+        make_registry_read_only(&h);
+        assert_eq!(
+            h.photos.has(h.alice, &hash_of(b"data")).await,
+            Err(PhotoError::Unavailable)
         );
     }
 

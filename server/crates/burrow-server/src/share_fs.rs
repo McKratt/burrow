@@ -289,7 +289,8 @@ mod tests {
     #[test]
     fn the_real_no_replace_move_refuses_to_replace_an_existing_file() {
         // This is the property the whole design leans on; it is checked on whatever
-        // platform the tests run on (macOS and Linux in CI).
+        // platform the tests run on (macOS on a developer machine, Linux in CI, which runs
+        // ubuntu-latest only).
         let s = setup(b"new");
         std::fs::write(s.dir.path().join("2024/a.jpg"), b"old").unwrap();
         let err = renameat_with(

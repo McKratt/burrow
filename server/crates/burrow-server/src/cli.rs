@@ -329,6 +329,9 @@ fn print_devices(out: &mut impl Write, devices: &[DeviceRecord], now: i64) -> io
             "revoked"
         } else if device.expires_at <= now {
             "expired"
+        } else if device.user_disabled_at.is_some() {
+            // Refused at every handshake and request, so it must not read as "active".
+            "user disabled"
         } else {
             "active"
         };
@@ -644,6 +647,7 @@ mod tests {
             issued_at: 0,
             expires_at: expires,
             revoked_at: revoked,
+            user_disabled_at: None,
         };
         let mut out = Vec::new();
         print_devices(
@@ -665,6 +669,37 @@ mod tests {
             text.contains("bb\t") && text.contains("\trevoked\t") && text.contains("\texpired\t"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn devices_of_a_disabled_user_are_not_shown_as_active() {
+        let device = |revoked: Option<i64>, expires: i64| DeviceRecord {
+            fingerprint: "aa".into(),
+            user_name: "bob".into(),
+            label: "phone".into(),
+            issued_at: 0,
+            expires_at: expires,
+            revoked_at: revoked,
+            user_disabled_at: Some(7),
+        };
+        let status_of = |record: DeviceRecord| {
+            let mut out = Vec::new();
+            print_devices(&mut out, &[record], 10).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            text.lines()
+                .nth(1)
+                .unwrap()
+                .split('\t')
+                .nth(3)
+                .unwrap()
+                .to_owned()
+        };
+        // The user is disabled, so the device is refused although it is neither revoked nor
+        // expired.
+        assert_eq!(status_of(device(None, 100)), "user disabled");
+        // A revoked or expired device keeps its own, more specific status.
+        assert_eq!(status_of(device(Some(1), 100)), "revoked");
+        assert_eq!(status_of(device(None, 5)), "expired");
     }
 
     #[test]

@@ -95,6 +95,8 @@ pub struct DeviceRecord {
     pub issued_at: i64,
     pub expires_at: i64,
     pub revoked_at: Option<i64>,
+    /// When the device's user was disabled, if so: all their devices are refused.
+    pub user_disabled_at: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -549,7 +551,8 @@ impl Registry {
     pub fn list_devices(&self, user_id: Option<i64>) -> Result<Vec<DeviceRecord>, RegistryError> {
         let conn = self.writer()?;
         let mut statement = conn.prepare(
-            "SELECT d.fingerprint, u.name, d.label, d.issued_at, d.expires_at, d.revoked_at
+            "SELECT d.fingerprint, u.name, d.label, d.issued_at, d.expires_at, d.revoked_at,
+                    u.disabled_at
              FROM devices d JOIN users u ON u.id = d.user_id
              WHERE ?1 IS NULL OR d.user_id = ?1
              ORDER BY d.issued_at, d.fingerprint",
@@ -562,6 +565,7 @@ impl Registry {
                 issued_at: row.get(3)?,
                 expires_at: row.get(4)?,
                 revoked_at: row.get(5)?,
+                user_disabled_at: row.get(6)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1278,6 +1282,10 @@ mod tests {
         let bobs = registry.list_devices(Some(bob)).unwrap();
         assert_eq!(bobs.len(), 1);
         assert_eq!(bobs[0].fingerprint, "bb22");
+        assert_eq!(
+            (all[0].user_disabled_at, bobs[0].user_disabled_at),
+            (None, Some(NOW + 1))
+        );
         assert!(registry.list_devices(Some(999)).unwrap().is_empty());
     }
 
