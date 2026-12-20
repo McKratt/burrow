@@ -30,7 +30,7 @@ use http_body_util::BodyExt;
 use rustix::io::Errno;
 use time::OffsetDateTime;
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc},
     task::JoinSet,
     time::{Instant, timeout, timeout_at},
 };
@@ -187,6 +187,20 @@ struct UserSlots {
     ops: Arc<Semaphore>,
 }
 
+/// Whether a request waits for a slot that is not free.
+///
+/// A request whose body has not been read must never wait: under HTTP/2 the streams of a
+/// connection share one receive window, so a stream that waits without reading its body
+/// stalls the uploads of the same connection that are really being written. Such requests
+/// (uploads) are refused at once instead, and the client retries later.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotWait {
+    /// Refuse at once with `Unavailable` when no slot is free.
+    Never,
+    /// Wait for a slot, until the deadline.
+    Until(Instant),
+}
+
 /// What a blocking share operation holds until its thread really ends.
 struct OpSlots {
     _user: OwnedSemaphorePermit,
@@ -300,25 +314,29 @@ impl Photos {
     }
 
     /// One slot of the user and one of the server, for a blocking share operation.
-    async fn op_slots(&self, user_id: i64, deadline: Instant) -> Result<OpSlots, PhotoError> {
+    async fn op_slots(&self, user_id: i64, wait: SlotWait) -> Result<OpSlots, PhotoError> {
         Ok(OpSlots {
-            _user: self
-                .acquire_until(self.slots(user_id).ops.clone(), deadline)
-                .await?,
-            _global: self.acquire_until(self.share_ops.clone(), deadline).await?,
+            _user: self.acquire(self.slots(user_id).ops.clone(), wait).await?,
+            _global: self.acquire(self.share_ops.clone(), wait).await?,
         })
     }
 
-    /// A permit of `slots`, or `Unavailable` when none is free by `deadline`.
-    async fn acquire_until(
+    /// A permit of `slots`, or `Unavailable` when none is free (by the deadline, when waiting).
+    async fn acquire(
         &self,
         slots: Arc<Semaphore>,
-        deadline: Instant,
+        wait: SlotWait,
     ) -> Result<OwnedSemaphorePermit, PhotoError> {
-        timeout_at(deadline, slots.acquire_owned())
-            .await
-            .map_err(|_| PhotoError::Unavailable)?
-            .map_err(|_| PhotoError::Internal)
+        match wait {
+            SlotWait::Never => slots.try_acquire_owned().map_err(|error| match error {
+                TryAcquireError::NoPermits => PhotoError::Unavailable,
+                TryAcquireError::Closed => PhotoError::Internal,
+            }),
+            SlotWait::Until(deadline) => timeout_at(deadline, slots.acquire_owned())
+                .await
+                .map_err(|_| PhotoError::Unavailable)?
+                .map_err(|_| PhotoError::Internal),
+        }
     }
 
     /// Run blocking share work off the async threads, bounded by the I/O timeout, which
@@ -329,18 +347,20 @@ impl Photos {
         user_id: i64,
         work: impl FnOnce() -> Result<T, PhotoError> + Send + 'static,
     ) -> Result<T, PhotoError> {
-        self.blocking_until(user_id, Instant::now() + self.io_timeout, work)
+        let deadline = Instant::now() + self.io_timeout;
+        self.blocking_until(user_id, SlotWait::Until(deadline), deadline, work)
             .await
     }
 
     async fn blocking_until<T: Send + 'static>(
         &self,
         user_id: i64,
+        wait: SlotWait,
         deadline: Instant,
         work: impl FnOnce() -> Result<T, PhotoError> + Send + 'static,
     ) -> Result<T, PhotoError> {
         let run = async {
-            let slots = self.op_slots(user_id, deadline).await?;
+            let slots = self.op_slots(user_id, wait).await?;
             let thread = tokio::task::spawn_blocking(move || {
                 let _slots = slots;
                 work()
@@ -398,7 +418,8 @@ impl Photos {
     ///
     /// `BadRequest` for a bad hash; `Unavailable` when the share is down.
     pub async fn has(&self, user_id: i64, sha256: &str) -> Result<bool, PhotoError> {
-        self.has_until(user_id, sha256, Instant::now() + self.io_timeout)
+        let deadline = Instant::now() + self.io_timeout;
+        self.has_until(user_id, sha256, SlotWait::Until(deadline), deadline)
             .await
     }
 
@@ -406,12 +427,13 @@ impl Photos {
         &self,
         user_id: i64,
         sha256: &str,
+        wait: SlotWait,
         deadline: Instant,
     ) -> Result<bool, PhotoError> {
         check_hash(sha256)?;
         let (registry, hash) = (self.registry.clone(), sha256.to_owned());
         let hooks = self.hooks.clone();
-        self.blocking_until(user_id, deadline, move || {
+        self.blocking_until(user_id, wait, deadline, move || {
             #[cfg(test)]
             hooks.pause(&hooks.before_read, user_id);
             let share = Share::open(&registry, user_id, &hooks)?;
@@ -424,6 +446,11 @@ impl Photos {
     ///
     /// `declared_len` is only a shortcut for a refusal; the cap is enforced on the
     /// bytes actually streamed.
+    ///
+    /// Takes no part in any queue: when the user's write cap, the server-wide write cap or a
+    /// share slot has no free place, the upload is refused at once with `Unavailable`, before
+    /// `body` is read, so the data of a refused HTTP/2 stream is dropped immediately and
+    /// cannot stall the other uploads of its connection. The client retries with backoff.
     ///
     /// # Errors
     ///
@@ -442,24 +469,25 @@ impl Photos {
         if declared_len.is_some_and(|len| len > self.max_photo_bytes) {
             return Err(PhotoError::TooLarge);
         }
-        // One bound for everything before the first byte is handled: the existence check, the
-        // wait for the write slot and the wait for the share slots.
+        // Nothing before the first byte is handled may wait for a slot: the body is still
+        // unread, and under HTTP/2 an unread body that waits stalls the other uploads of the
+        // connection (see `SlotWait`). So every slot is taken without waiting and a busy
+        // server answers `Unavailable` at once; the client retries with backoff. One bound
+        // remains, for the existence check itself (the I/O of one share operation).
         let before_writing = Instant::now() + self.io_timeout;
         if self
-            .has_until(user_id, &upload.sha256, before_writing)
+            .has_until(user_id, &upload.sha256, SlotWait::Never, before_writing)
             .await?
         {
             return Ok(PutOutcome::Existing);
         }
-        // The user's own cap first, then the server-wide one: a user over their cap waits
-        // without holding a server-wide writer slot.
+        // The user's own cap first, then the server-wide one.
         let write_slots = (
-            self.acquire_until(self.slots(user_id).writes.clone(), before_writing)
+            self.acquire(self.slots(user_id).writes.clone(), SlotWait::Never)
                 .await?,
-            self.acquire_until(self.writers.clone(), before_writing)
-                .await?,
+            self.acquire(self.writers.clone(), SlotWait::Never).await?,
         );
-        let op_slots = self.op_slots(user_id, before_writing).await?;
+        let op_slots = self.op_slots(user_id, SlotWait::Never).await?;
         let (tx, rx) = mpsc::channel(CHUNKS_IN_FLIGHT);
         let job = WriteJob {
             registry: self.registry.clone(),
@@ -560,7 +588,7 @@ impl Photos {
         for (user_id, path) in shares {
             // Like every share access: under the user's cap and the server-wide cap, and the
             // thread keeps its slots until it ends.
-            let Ok(slots) = self.op_slots(user_id, wait_until).await else {
+            let Ok(slots) = self.op_slots(user_id, SlotWait::Until(wait_until)).await else {
                 tracing::warn!("a share could not be swept; skipping it");
                 continue;
             };
@@ -1487,7 +1515,7 @@ pub(crate) mod tests {
             put(&h, h.alice, b"one", "a.jpg").await,
             Err(PhotoError::Unavailable)
         );
-        // Its thread still holds the only slot, so the same user's next upload waits, then gets 503...
+        // Its thread still holds the only slot, so the same user's next upload is refused at once...
         assert_eq!(
             put(&h, h.alice, b"two", "b.jpg").await,
             Err(PhotoError::Unavailable)
@@ -1679,10 +1707,13 @@ pub(crate) mod tests {
         feeder.abort();
     }
 
+    /// How long a refusal for lack of a slot may take. Far below `io_timeout_secs` (10 s in the
+    /// harness), so a refusal that waited for a slot would fail the tests below.
+    const REFUSED_AT_ONCE: Duration = Duration::from_secs(2);
+
     #[tokio::test]
-    async fn the_global_write_cap_refuses_the_extra_uploader_while_reads_still_work() {
+    async fn the_global_write_cap_refuses_the_extra_uploader_at_once_while_reads_still_work() {
         let h = harness_with(|l| {
-            l.io_timeout_secs = 1;
             l.max_writes = 1;
         });
         let (app, written) = (app_of(&h), count_written_chunks(&h));
@@ -1694,13 +1725,18 @@ pub(crate) mod tests {
         })
         .await;
 
-        // Bob has slots of his own, but the server-wide writer cap is taken.
+        // Bob has slots of his own, but the server-wide writer cap is taken: he is refused
+        // without waiting for it, so his body is never left unread behind a wait.
         let started = Instant::now();
         assert_eq!(
             put(&h, h.bob, b"bobs photo", "b.jpg").await,
             Err(PhotoError::Unavailable)
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            started.elapsed() < REFUSED_AT_ONCE,
+            "{:?}",
+            started.elapsed()
+        );
         // Reads are not affected by the writer cap.
         let uri = format!("/v1/photos/{}", hash_of(b"x"));
         assert_eq!(call(&app, "bb22", "HEAD", &uri).await, 404);
@@ -1712,6 +1748,74 @@ pub(crate) mod tests {
             put(&h, h.bob, b"bobs photo", "b.jpg").await,
             Ok(PutOutcome::Created)
         );
+    }
+
+    #[tokio::test]
+    async fn an_upload_over_the_users_write_cap_is_refused_at_once() {
+        let h = harness_with(|l| {
+            l.max_writes_per_user = 1;
+        });
+        let written = count_written_chunks(&h);
+        let bytes = b"0123456789".to_vec();
+        let (tx, first) = start_trickling_upload(&h, h.alice, &bytes, "a.jpg");
+        let feeder = feed_slowly(tx, bytes, Duration::from_millis(250));
+        eventually("alice's writer is running", || {
+            written.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+
+        let started = Instant::now();
+        assert_eq!(
+            put(&h, h.alice, b"second", "b.jpg").await,
+            Err(PhotoError::Unavailable)
+        );
+        assert!(
+            started.elapsed() < REFUSED_AT_ONCE,
+            "{:?}",
+            started.elapsed()
+        );
+
+        feeder.await.unwrap();
+        assert_eq!(first.await.unwrap(), Ok(PutOutcome::Created));
+        // The refusal left nothing behind and the slot is free again.
+        assert_eq!(
+            put(&h, h.alice, b"second", "b.jpg").await,
+            Ok(PutOutcome::Created)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upload_finding_no_share_slot_free_is_refused_at_once() {
+        let h = harness_with(|l| {
+            l.max_share_ops_per_user = 1;
+        });
+        let (app, latch) = (app_of(&h), Latch::default());
+        let entered = hang_alices_reads(&h, &latch);
+        let uri = format!("/v1/photos/{}", hash_of(b"x"));
+        let hung = start_hung_heads(&app, &uri, 1);
+        eventually("the read reached the share", || {
+            entered.load(Ordering::SeqCst) == 1
+        })
+        .await;
+
+        // The only share slot of alice is held by a hung read. Her upload must not wait for it
+        // (its body would sit unread meanwhile): it is refused straight away.
+        let started = Instant::now();
+        assert_eq!(
+            put(&h, h.alice, b"one", "a.jpg").await,
+            Err(PhotoError::Unavailable)
+        );
+        assert!(
+            started.elapsed() < REFUSED_AT_ONCE,
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(entered.load(Ordering::SeqCst), 1, "the upload got through");
+
+        latch.open();
+        for request in hung {
+            assert_eq!(request.await.unwrap(), 404);
+        }
     }
 
     #[tokio::test]

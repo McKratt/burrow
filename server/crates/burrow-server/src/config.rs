@@ -57,21 +57,25 @@ pub struct Limits {
     pub max_connections_per_device: usize,
     /// Most hashes accepted in one `have` request. Default 1000.
     pub max_hashes_per_have: usize,
-    /// Photo uploads one user may write at once; further uploads wait for a slot, then
-    /// get a 503. Must be below `max_share_ops_per_user`. Default 4.
+    /// Photo uploads one user may write at once. A further upload is refused at once with a
+    /// 503, before its body is read, and the client must retry with backoff (an upload that
+    /// waited would stall the other uploads of its HTTP/2 connection). Must be below
+    /// `max_share_ops_per_user`. Default 4.
     pub max_writes_per_user: usize,
     /// Photo uploads written at once across all users. A writer holds a share slot for as
     /// long as its client keeps sending, so this keeps slow uploaders from taking every
-    /// slot. Must be below `max_share_ops`. Default 16.
+    /// slot. Like the per-user cap, it refuses an extra upload at once with a 503 instead of
+    /// making it wait. Must be below `max_share_ops`. Default 16.
     pub max_writes: usize,
-    /// Seconds one phase of a storage request (waiting for a slot, a read, a write, an
-    /// fsync) may take before the request is answered with 503. A client that stays silent
+    /// Seconds one phase of a storage request (waiting for a share slot, a read, a write, an
+    /// fsync) may take before the request is answered with 503. An upload never waits for a
+    /// slot, so for it only the I/O phases count. A client that stays silent
     /// this long while it sends the body is answered with 408 instead. A stalled share can
     /// hold an upload for three such phases in a row, so `3 * io_timeout_secs + 5` must be
     /// below `idle_timeout_secs`, or the client would see a reset instead of the 503. The
     /// blocking write itself is not cancelled by the 503 (see `Photos::put`). Default 10.
     pub io_timeout_secs: u64,
-    /// Seconds an upload may take in total, from the first byte it waits for to the last one
+    /// Seconds an upload may take in total, from the moment it is admitted to the last byte
     /// received. `io_timeout_secs` only bounds the silence between two chunks, so without this
     /// a client sending one byte just before each timeout would keep its writer and share
     /// slots for ever. Past the deadline the upload is answered with a 408 and its temporary
@@ -80,7 +84,8 @@ pub struct Limits {
     /// be greater than `io_timeout_secs`. Default 3600.
     pub max_upload_secs: u64,
     /// Blocking operations on one user's share at once (reads and writes, hung ones included);
-    /// extra requests wait, then get a 503. At most `max_share_ops`. Default 8.
+    /// extra reads wait up to `io_timeout_secs`, then get a 503, and extra uploads get a 503
+    /// at once. At most `max_share_ops`. Default 8.
     pub max_share_ops_per_user: usize,
     /// Blocking operations on all shares at once, so a hung mount can never exhaust the
     /// thread pool the registry check also uses. At most 256 (half the pool). Default 64.

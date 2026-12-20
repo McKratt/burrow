@@ -6,6 +6,7 @@ mod common;
 use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use aws_lc_rs::digest;
@@ -18,7 +19,10 @@ struct Photo {
 }
 
 fn photo(seed: &str) -> Photo {
-    let bytes = format!("synthetic photo bytes for {seed}").into_bytes();
+    photo_of(format!("synthetic photo bytes for {seed}").into_bytes())
+}
+
+fn photo_of(bytes: Vec<u8>) -> Photo {
     let hash = digest::digest(&digest::SHA256, &bytes)
         .as_ref()
         .iter()
@@ -28,9 +32,13 @@ fn photo(seed: &str) -> Photo {
 }
 
 /// Handshakes never wait for a registry slot, so a device opening eight connections at once
-/// needs a per-device lookup cap of eight.
-fn eight_concurrent_connections(limits: &mut Limits) {
+/// needs a per-device lookup cap of eight. Uploads never wait for a write slot either (a busy
+/// server refuses them at once), so eight uploads at once need room for eight writers, and
+/// for the share operation of each one's existence check on top.
+fn eight_concurrent_uploads(limits: &mut Limits) {
     limits.max_registry_lookups_per_device = 8;
+    limits.max_writes_per_user = 8;
+    limits.max_share_ops_per_user = 16;
 }
 
 const TAKEN: &str = "2024-05-17T10:00:00+02:00";
@@ -449,7 +457,7 @@ async fn a_different_photo_with_the_same_name_gets_a_numbered_suffix() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn different_photos_with_one_name_uploaded_concurrently_all_survive() {
-    let env = Env::with_limits(eight_concurrent_connections).await;
+    let env = Env::with_limits(eight_concurrent_uploads).await;
     let photos: Vec<Photo> = (0..8).map(|i| photo(&format!("race {i}"))).collect();
     let tasks: Vec<_> = photos
         .iter()
@@ -471,7 +479,7 @@ async fn different_photos_with_one_name_uploaded_concurrently_all_survive() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_same_photo_uploaded_concurrently_leaves_one_file_and_one_row() {
-    let env = Env::with_limits(eight_concurrent_connections).await;
+    let env = Env::with_limits(eight_concurrent_uploads).await;
     let p = photo("twins");
     let tasks: Vec<_> = (0..8)
         .map(|i| env.put_task(&env.fx.alice, &p, &format!("twin-{i}.jpg")))
@@ -847,6 +855,40 @@ async fn the_have_body_is_limited_to_what_the_cap_allows() {
 }
 
 #[tokio::test]
+async fn a_pretty_printed_have_list_at_the_cap_is_accepted() {
+    // A client may indent its JSON: one hash per line with four spaces is 72 bytes a hash.
+    let env = Env::new().await;
+    let cap = burrow_server::config::Limits::default().max_hashes_per_have;
+    let hashes: Vec<String> = (0..cap)
+        .map(|i| photo(&format!("listed {i}")).hash)
+        .collect();
+    let body = format!(
+        "[\n{}\n]",
+        hashes
+            .iter()
+            .map(|hash| format!("    \"{hash}\""))
+            .collect::<Vec<_>>()
+            .join(",\n")
+    );
+    assert!(
+        body.len() > 70 * cap + 1024,
+        "the body must be bigger than the old budget"
+    );
+    let response = env
+        .request(
+            &env.fx.alice,
+            "POST",
+            "/v1/photos/have".into(),
+            vec![("Content-Type".into(), "application/json".into())],
+            body.into_bytes(),
+        )
+        .await;
+    assert_eq!(response.status, 200, "{response:?}");
+    let missing: Vec<String> = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(missing, hashes);
+}
+
+#[tokio::test]
 async fn a_refused_have_request_comes_back_with_an_empty_body() {
     let env = Env::with_limits(|l| l.max_hashes_per_have = 2).await;
     let json = || vec![("Content-Type".to_owned(), "application/json".to_owned())];
@@ -1033,4 +1075,159 @@ async fn a_user_added_later_gets_an_own_share_and_isolation_holds_for_any_number
     assert_eq!(env.put(&dana, &p, "a.jpg").await, 201);
     assert_eq!(tree(&env.fx.share("dana")), ["2024/05/a.jpg"]);
     assert_eq!(env.missing(&dana, &[&p.hash]).await, Vec::<String>::new());
+}
+
+// ---- uploads refused for lack of a slot, on one HTTP/2 connection ----
+//
+// A phone sends many uploads over one HTTP/2 connection, and every stream shares the
+// connection's receive window (1 MB). An upload that waited for a slot without reading its
+// body would use up that window and stall the uploads that are really being written, so a
+// refusal must come at once.
+
+/// A request body the test controls: `head` goes out at once, then the body waits for
+/// `release` (when there is one), then `tail` goes out and the body ends.
+struct GatedBody {
+    head: Option<hyper::body::Bytes>,
+    release: Option<tokio::sync::oneshot::Receiver<()>>,
+    tail: Option<hyper::body::Bytes>,
+}
+
+impl hyper::body::Body for GatedBody {
+    type Data = hyper::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        use std::{future::Future, pin::Pin, task::Poll};
+
+        if let Some(head) = self.head.take() {
+            return Poll::Ready(Some(Ok(hyper::body::Frame::data(head))));
+        }
+        if let Some(release) = self.release.as_mut() {
+            match Pin::new(release).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(_) => self.release = None,
+            }
+        }
+        Poll::Ready(
+            self.tail
+                .take()
+                .map(|tail| Ok(hyper::body::Frame::data(tail))),
+        )
+    }
+}
+
+type H2Photos = hyper::client::conn::http2::SendRequest<GatedBody>;
+
+const THREE_MIB: usize = 3 * 1024 * 1024;
+
+/// A synthetic photo of three MiB, larger than the connection window, different per `seed`.
+fn big_photo(seed: u8) -> Photo {
+    photo_of(
+        (0..THREE_MIB)
+            .map(|i| u8::try_from(i % 251).unwrap().wrapping_add(seed))
+            .collect(),
+    )
+}
+
+fn h2_put(sender: &H2Photos, photo: &Photo, body: GatedBody) -> tokio::task::JoinHandle<u16> {
+    let mut sender = sender.clone();
+    let request = hyper::Request::put(format!("https://localhost/v1/photos/{}", photo.hash))
+        .header("x-burrow-filename", format!("{}.jpg", &photo.hash[..8]))
+        .header("x-burrow-taken-at", TAKEN)
+        .header("content-length", photo.bytes.len())
+        .body(body)
+        .unwrap();
+    tokio::spawn(async move {
+        sender
+            .send_request(request)
+            .await
+            .expect("the server answers")
+            .status()
+            .as_u16()
+    })
+}
+
+fn whole_body(photo: &Photo) -> GatedBody {
+    GatedBody {
+        head: Some(hyper::body::Bytes::from(photo.bytes.clone())),
+        release: None,
+        tail: None,
+    }
+}
+
+async fn within<T>(secs: u64, what: &str, task: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(secs), task)
+        .await
+        .unwrap_or_else(|_| panic!("gave up waiting for: {what}"))
+}
+
+/// One upload is being written and holds the only slot the limits allow. Two more, with
+/// bodies bigger than the connection window, follow on the same connection: they must be
+/// refused with 503 at once, and the first must finish without a stall.
+async fn extra_uploads_are_refused_at_once_on_one_connection(env: &Env) {
+    let (mut sender, _connection) =
+        common::h2_connect::<GatedBody>(&env.fx, env.server.addr, &env.fx.alice).await;
+    let (first, second, third) = (big_photo(1), big_photo(2), big_photo(3));
+
+    // The first upload sends two MiB and then holds back the rest, so it stays in progress.
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (head, tail) = first.bytes.split_at(2 * 1024 * 1024);
+    let first_status = h2_put(
+        &sender,
+        &first,
+        GatedBody {
+            head: Some(hyper::body::Bytes::copy_from_slice(head)),
+            release: Some(release_rx),
+            tail: Some(hyper::body::Bytes::copy_from_slice(tail)),
+        },
+    );
+    // Its writer has taken its slots once its temporary file exists.
+    let temp_folder = env.alice_share().join(".burrow-tmp");
+    within(5, "the first upload to be written", async {
+        while std::fs::read_dir(&temp_folder).map_or(true, |mut files| files.next().is_none()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    // `io_timeout_secs` is 10: waiting for a slot would show as a slow answer here.
+    let started = std::time::Instant::now();
+    let refused = [
+        h2_put(&sender, &second, whole_body(&second)),
+        h2_put(&sender, &third, whole_body(&third)),
+    ];
+    for task in refused {
+        assert_eq!(within(4, "a refusal", task).await.unwrap(), 503);
+    }
+    assert!(started.elapsed() < Duration::from_secs(4));
+
+    // The refused streams took nothing from the first upload: the rest of it goes through.
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        within(5, "the first upload", first_status).await.unwrap(),
+        201
+    );
+    sender.ready().await.unwrap();
+    assert_eq!(
+        tree(&env.alice_share()),
+        [format!("2024/05/{}.jpg", &first.hash[..8])]
+    );
+    // A refused client retries later and is then served.
+    let retry = h2_put(&sender, &second, whole_body(&second));
+    assert_eq!(within(5, "the retry", retry).await.unwrap(), 201);
+}
+
+#[tokio::test]
+async fn uploads_over_the_users_write_cap_are_refused_at_once_without_stalling_the_active_one() {
+    let env = Env::with_limits(|l| l.max_writes_per_user = 1).await;
+    extra_uploads_are_refused_at_once_on_one_connection(&env).await;
+}
+
+#[tokio::test]
+async fn uploads_over_the_global_write_cap_are_refused_at_once_without_stalling_the_active_one() {
+    let env = Env::with_limits(|l| l.max_writes = 1).await;
+    extra_uploads_are_refused_at_once_on_one_connection(&env).await;
 }

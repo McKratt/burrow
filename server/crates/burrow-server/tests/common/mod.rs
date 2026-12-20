@@ -396,6 +396,40 @@ pub fn client_config(
     config
 }
 
+/// An HTTP/2 client over mTLS, for tests that need several requests in flight on one
+/// connection. The returned task ends when the connection does.
+pub async fn h2_connect<B>(
+    fixture: &Fixture,
+    addr: SocketAddr,
+    identity: &Identity,
+) -> (hyper::client::conn::http2::SendRequest<B>, JoinHandle<()>)
+where
+    B: hyper::body::Body + Send + Unpin + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let mut config = fixture.client_config(Some(identity));
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    let (sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    (
+        sender,
+        tokio::spawn(async move {
+            let _ = connection.await;
+        }),
+    )
+}
+
 #[derive(Debug)]
 pub struct Response {
     pub status: u16,

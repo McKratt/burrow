@@ -14,14 +14,16 @@ use axum::{
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
-    photos::{PhotoError, Photos, PutOutcome, Upload, check_hash},
+    photos::{PhotoError, Photos, PutOutcome, Upload},
     registry::AuthenticatedUser,
 };
 
 const FILENAME_HEADER: &str = "x-burrow-filename";
 const TAKEN_AT_HEADER: &str = "x-burrow-taken-at";
-/// Room for one quoted hash and a comma in a `have` list.
-const BYTES_PER_LISTED_HASH: usize = 70;
+/// Room for one hash in a `have` list: its 64 characters, the quotes and a comma (67 bytes),
+/// plus the indentation and line break of a pretty-printed list (a client may indent with four
+/// spaces or a tab) with some slack.
+const BYTES_PER_LISTED_HASH: usize = 80;
 
 pub(crate) fn routes(photos: Arc<Photos>) -> Router {
     let have_limit = photos.max_hashes() * BYTES_PER_LISTED_HASH + 1024;
@@ -80,7 +82,6 @@ async fn have(
         StatusCode::PAYLOAD_TOO_LARGE => PhotoError::TooLarge,
         _ => PhotoError::BadRequest,
     })?;
-    hashes.iter().try_for_each(|hash| check_hash(hash))?;
     Ok(Json(photos.missing(user.user_id(), hashes).await?))
 }
 

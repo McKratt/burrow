@@ -417,29 +417,7 @@ async fn h2_client(
     addr: std::net::SocketAddr,
     identity: &common::Identity,
 ) -> (H2Sender, tokio::task::JoinHandle<()>) {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-
-    let mut config = fixture.client_config(Some(identity));
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
-        .connect(
-            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-            tcp,
-        )
-        .await
-        .unwrap();
-    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
-    let (sender, connection) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
-            .await
-            .unwrap();
-    (
-        sender,
-        tokio::spawn(async move {
-            let _ = connection.await;
-        }),
-    )
+    common::h2_connect(fixture, addr, identity).await
 }
 
 async fn h2_whoami(sender: &mut H2Sender) -> (u16, String) {
