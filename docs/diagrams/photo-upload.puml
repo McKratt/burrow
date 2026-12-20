@@ -1,0 +1,81 @@
+@startuml photo-upload
+!pragma layout smetana
+title Photo upload: PUT /v1/photos/{sha256}
+
+start
+:Client sends PUT with the hash in the path,\nX-Burrow-Filename and optional X-Burrow-Taken-At;
+if (hash is 64 lowercase hex, name is safe,\ndate parses?) then (no)
+  :400 Bad Request;
+  stop
+else (yes)
+endif
+if (Content-Length above the photo size cap?) then (yes)
+  :413 Payload Too Large;
+  stop
+else (no)
+endif
+if (share operation slots free within io_timeout,\nshare opens and its marker file matches the user?) then (no)
+  :503 Service Unavailable;
+  stop
+else (yes)
+endif
+if (registry row and file already on the share?) then (yes)
+  :200 OK, nothing written;
+  stop
+else (no)
+endif
+if (user write slot, global writer slot and\nshare operation slots free within io_timeout?) then (no)
+  :503 Service Unavailable;
+  stop
+else (yes)
+endif
+if (share is writable?) then (no)
+  :503 Service Unavailable;
+  stop
+else (yes)
+endif
+:Create temp file in <share>/.burrow-tmp/ (mode 0640);
+note right
+  Streaming, per chunk:
+  silent client for io_timeout: 408
+  upload longer than max_upload_secs in total: 408
+  bytes above the cap: 413
+  SHA-256 and size updated on every chunk
+end note
+if (SHA-256 of the bytes equals the path hash?) then (no)
+  :400 Bad Request, temp file removed;
+  stop
+else (yes)
+endif
+:fsync the temp file;
+:Create YYYY/MM folders from the capture date\n(or unknown-date when there is none);
+if (a free name exists: name, name (2), ...\nup to name (999)?) then (no)
+  :409 Conflict, temp file removed;
+  stop
+else (yes)
+endif
+note right
+  Placed by a no-replace move. Never overwrites.
+  Where the file system lacks it, a hard link and unlink.
+end note
+:fsync each folder up to the share root;
+if (device still active and belongs to the user?) then (no)
+  :403 Forbidden, placed file removed;
+  stop
+else (yes)
+endif
+if (photo row inserted for (user, sha256)?) then (yes)
+  :201 Created;
+  stop
+else (no, an identical upload won the race)
+  :Remove our placed file, keep the winner's file;
+  :200 OK;
+  stop
+endif
+note right
+  Any I/O error after placement: 503.
+  Disk full (ENOSPC or EDQUOT): 507 Insufficient Storage.
+  Any error after placement also removes the placed file,
+  so no row points at a missing file.
+end note
+@enduml

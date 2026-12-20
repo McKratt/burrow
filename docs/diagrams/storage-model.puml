@@ -1,0 +1,46 @@
+@startuml storage-model
+!pragma layout smetana
+title Storage model: registry tables and share folders
+
+class users {
+  id INTEGER PRIMARY KEY AUTOINCREMENT
+  name TEXT NOT NULL UNIQUE
+  share_path TEXT NOT NULL
+  disabled_at INTEGER
+}
+
+class devices {
+  fingerprint TEXT PRIMARY KEY
+  user_id INTEGER NOT NULL
+  label TEXT NOT NULL
+  issued_at INTEGER NOT NULL
+  expires_at INTEGER NOT NULL
+  revoked_at INTEGER
+}
+
+class photos {
+  user_id INTEGER NOT NULL
+  sha256 TEXT NOT NULL
+  rel_path TEXT NOT NULL
+  size INTEGER NOT NULL
+  taken_at INTEGER
+  created_at INTEGER NOT NULL
+  UNIQUE (user_id, sha256)
+}
+
+users "1" -- "0..*" devices : user_id
+users "1" -- "0..*" photos : user_id
+
+note as folders
+  Folder tree of one user's share (<share>/)
+  |= Path |= Meaning |
+  | .burrow-share | marker file, holds the user id |
+  | .burrow-tmp/ | temporary files while uploading |
+  | 2024/05/photo.jpg | rel_path is "2024/05/photo.jpg" |
+  | unknown-date/x.jpg | used when the photo has no capture date |
+  photos.rel_path is relative to the share.
+  Names are kept as sent. A taken name gets " (2)", " (3)"...
+end note
+
+photos .. folders
+@enduml

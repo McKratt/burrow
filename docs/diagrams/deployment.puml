@@ -1,0 +1,47 @@
+@startuml deployment
+!pragma layout smetana
+title Burrow server: deployment and where each secret lives
+
+actor "Admin" as admin
+node "Phone (outside the host)" as phone {
+  artifact "Device key and certificate\n(created at enrollment)" as devkey
+}
+
+node "Host (serving machine)" as host {
+  node "burrow-server process" as proc
+  artifact "registry.sqlite\nmode 0600, private directory" as reg
+  artifact "server.key\nmode 0600" as skey
+  artifact "server.pem" as spem
+  artifact "ca.pem\n(public trust root)" as capem
+  folder "Share of user alice\nlocal disk" as sa
+  folder "Share of user bob\nmounted network share" as sb
+}
+
+node "Removable media or admin machine\n(CA key kept here between enrollments)" as cam {
+  artifact "ca.key\nmode 0600" as cakey
+}
+
+admin --> proc : CLI on the host
+proc --> reg : registry reads and writes
+proc --> skey : read at start-up
+proc --> spem : read at start-up
+proc --> capem : trust root at start-up
+proc --> sa : photos
+proc --> sb : photos
+cakey ..> capem : same CA, copied as ca.pem
+phone --> proc : mTLS over the network\nonly the listening port is open
+
+note right of cam
+  enroll sign needs the CA key AND the registry
+  (through the config) on the same machine. Copy
+  ca.key to the host only while a device is being
+  enrolled, then remove it. The CSR and the bundle
+  travel out of band.
+end note
+
+note bottom of sb
+  A mounted share must hold the marker file
+  .burrow-share. If the mount drops, the share
+  answers 503 and nothing lands on the local disk.
+end note
+@enduml
