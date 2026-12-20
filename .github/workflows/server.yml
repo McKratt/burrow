@@ -47,6 +47,13 @@ jobs:
       - name: Run server checks
         run: mise run server:check
 
+      - name: Check the documentation links
+        run: mise run docs:links
+
+      - name: Run the documentation quickstart
+        # Needs openssl and python3, both present on ubuntu-latest.
+        run: mise run docs:quickstart
+
       - name: SonarCloud scan
         # Secrets are not available to pull requests from forks, so the scan is
         # skipped for them. The checks above still run for every event.
