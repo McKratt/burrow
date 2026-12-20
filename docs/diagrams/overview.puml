@@ -1,0 +1,52 @@
+@startuml overview
+!pragma layout smetana
+title Burrow server: components and trust boundary
+
+actor "Admin" as admin
+actor "Phone app\n(external client)" as phone
+
+rectangle "Server host" {
+  component "burrow-server CLI\ninit, ca, users, enroll, devices, serve" as cli
+
+  rectangle "burrow-server process" as proc {
+    rectangle "mTLS only" as boundary {
+      component "Accept loop\nconnection and handshake caps" as accept
+      component "TLS verifier\nCA chain + registry check" as tls
+      component "Request layer\nregistry check on every request" as reqlayer
+      component "Routes\n/v1/whoami, /v1/photos" as routes
+    }
+    component "Share I/O slots\nper-user and global caps" as slots
+  }
+
+  database "SQLite registry\nusers, devices, photos" as db
+  folder "User shares\n<share>/YYYY/MM/<name>" as shares
+  file "ca.pem\n(public trust root)" as ca
+  file "server.pem / server.key" as serverkey
+}
+
+node "Admin machine or removable media\n(outside the host; ca.key copied in\nonly while a device is enrolled)" as cakeybox {
+  file "ca.key" as cakey
+}
+
+admin --> cli : runs commands
+cli --> db : users, devices, enroll rows
+cli --> ca : reads the trust root
+cakey ..> cli : enroll sign, ca issue-server\nneed the key
+cli --> shares : users add: sets up share
+
+phone --> accept : HTTPS over TLS 1.3\nwith client certificate
+serverkey --> accept : server identity
+ca --> tls : trust root
+accept --> tls : handshake
+tls --> db : fingerprint lookup
+accept --> reqlayer : authenticated connection
+reqlayer --> db : fingerprint lookup per request
+reqlayer --> routes : allowed requests only
+routes --> slots : photo reads and writes
+slots --> shares : files, per user folder
+
+legend bottom
+  Arrows show who calls whom. The boundary "mTLS only" is the single
+  listening socket: no plaintext, no anonymous route.
+endlegend
+@enduml

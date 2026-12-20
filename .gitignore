@@ -24,6 +24,7 @@ data/
 
 # Claude Code and tooling (local state)
 .claude/settings.local.json
+.claude/worktrees/
 .remember/
 
 # macOS

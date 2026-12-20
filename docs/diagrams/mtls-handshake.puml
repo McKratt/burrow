@@ -1,0 +1,64 @@
+@startuml mtls-handshake
+!pragma layout smetana
+title mTLS handshake and per-request registry check
+
+participant "Client\n(phone app)" as client
+participant "Listener\n(accept loop)" as listener
+participant "TLS verifier" as verifier
+participant "Registry\n(SQLite)" as registry
+participant "Router\n(request layer)" as router
+
+client -> listener : TCP connect
+note over listener
+  A connection permit is taken before accept().
+  Over max_connections, clients wait in the backlog.
+end note
+listener -> verifier : TLS 1.3 handshake, client certificate
+note over listener
+  The whole handshake must finish within
+  handshake_timeout_secs, or the socket is dropped.
+end note
+
+verifier -> verifier : chain check against ca.pem only
+alt chain invalid or no client certificate
+  verifier -> client : TLS alert, handshake rejected
+else chain valid
+  verifier -> registry : fingerprint = SHA-256 of the certificate DER
+  alt lookup slot free and device active
+    registry --> verifier : device, user
+    verifier --> listener : handshake accepted
+  else unknown, revoked, disabled or expired
+    registry --> verifier : no device
+    verifier -> client : TLS alert, handshake rejected
+  else lookup busy or registry unreadable
+    registry --> verifier : no answer
+    verifier -> client : TLS alert, handshake rejected (fail closed)
+  end
+end
+
+listener -> listener : device connection cap
+note right
+  Over max_connections_per_device the
+  connection is dropped before any byte is read.
+end note
+
+client -> router : HTTP request (h2 or http/1.1)
+router -> registry : fingerprint lookup again
+alt device allowed
+  registry --> router : user
+  router -> client : handler response (2xx, 4xx from the handler)
+else device revoked, user disabled or expired
+  registry --> router : no device
+  router -> client : 403 Forbidden
+  note over router
+    HTTP/1.1: Connection: close.
+    The connection is then shut down gracefully.
+  end note
+else lookup busy or registry unreadable
+  router -> client : 503 Service Unavailable
+  note over router
+    Not a revocation: the request is refused and
+    the connection is closed, so the client retries later.
+  end note
+end
+@enduml

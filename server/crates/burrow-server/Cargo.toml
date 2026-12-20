@@ -1,0 +1,51 @@
+[package]
+name = "burrow-server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "burrow_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "burrow-server"
+path = "src/main.rs"
+
+[dependencies]
+aws-lc-rs.workspace = true
+axum.workspace = true
+burrow-pki.workspace = true
+clap.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+percent-encoding.workspace = true
+rusqlite.workspace = true
+rusqlite_migration.workspace = true
+rustix = { workspace = true, features = ["process"] }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+time = { workspace = true, features = ["formatting"] }
+tokio.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+unicode-normalization.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+pem.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client"] }
+rcgen.workspace = true
+x509-parser.workspace = true
+serde_json.workspace = true
+# TLS 1.2 is enabled for tests only, to prove the server refuses it.
+rustls = { workspace = true, features = ["tls12"] }
+tempfile.workspace = true
+tower.workspace = true

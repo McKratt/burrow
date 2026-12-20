@@ -1,11 +1,20 @@
 [tools]
 "aqua:taiki-e/cargo-llvm-cov" = "latest"
 cargo-deny = "latest"
-rust = { version = "latest", components = ["llvm-tools"] }
+cmake = "latest"
+rust = { version = "latest", components = ["rustfmt", "clippy", "llvm-tools"] }
 swift = "latest"
 swiftformat = "latest"
 swiftlint = "latest"
 xcbeautify = "latest"
+
+# PlantUML native binaries (no Java needed) for the documentation diagrams.
+[tools."github:plantuml/plantuml"]
+version = "1.2026.10"
+
+[tools."github:plantuml/plantuml".platforms]
+macos-arm64 = { asset_pattern = "native-plantuml-macos-arm64-*.zip" }
+linux-x64 = { asset_pattern = "native-plantuml-linux-amd64-*.zip" }
 
 # Layout assumed by the tasks below: the Rust server lives in `server/` (Cargo
 # workspace) and the Swift app in `ios/`. Change the `dir` of a task group if
@@ -44,10 +53,41 @@ description = "Check server dependencies for known vulnerabilities and license i
 dir = "server"
 run = "cargo deny check"
 
+[tasks."server:check"]
+description = "Run every server check in sequence (fmt, lint, coverage which also runs every test, audit); aggregate tasks lint, test and check also need ios/, so this one is server-only"
+run = [
+  { task = "server:fmt" },
+  { task = "server:lint" },
+  { task = "server:coverage" },
+  { task = "server:audit" },
+]
+
+# ----- documentation
+
+[tasks."docs:diagrams"]
+description = "Render every PlantUML diagram (docs/diagrams/*.puml) to docs/img/*.svg"
+run = "plantuml -tsvg -o ../img docs/diagrams/*.puml"
+
+[tasks."docs:links"]
+description = "Check documentation links, diagram images and the .puml/.svg pairing (no PlantUML needed)"
+run = "scripts/docs-links.sh"
+
+[tasks."docs:check"]
+description = "Check documentation links and that docs/img is up to date with docs/diagrams (needs PlantUML)"
+run = "scripts/docs-check.sh"
+
+[tasks."docs:quickstart"]
+description = "Run the README Quickstart for real against the debug server binary"
+depends = ["server:build"]
+env = { BURROW_BIN = "server/target/debug/burrow-server" }
+run = "scripts/quickstart.sh"
+
 # ------------------------------------------------------------------- app (Swift)
 
 [env]
 IOS_SCHEME = "Burrow"
+# plantroute is built once from the mk-plantuml plugin into this cache directory.
+_.path = ["{{env.HOME}}/.cache/mk-plantuml/target/release"]
 
 [tasks."ios:build"]
 description = "Build the iOS app for a generic device without code signing"

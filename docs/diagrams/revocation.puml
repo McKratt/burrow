@@ -1,0 +1,50 @@
+@startuml revocation
+!pragma layout smetana
+title Revoking a device or disabling a user
+
+actor "Admin" as admin
+participant "CLI" as cli
+participant "Registry\n(SQLite)" as registry
+participant "Open connection\n(already accepted)" as open
+participant "Request layer" as router
+participant "New connection\n(handshake)" as newconn
+participant "TLS verifier" as verifier
+
+admin -> cli : devices revoke --fingerprint F\nor users disable --name N
+cli -> registry : set revoked_at on the device,\nor disabled_at on the user
+note right
+  Unknown fingerprint: "no such device" error.
+  A user disable covers all of the user's devices.
+end note
+
+== Existing connection ==
+open -> router : next request
+router -> registry : fingerprint lookup
+registry --> router : not active
+router --> open : 403 Forbidden
+note over router
+  HTTP/1.1: Connection: close, then the
+  connection shuts down. HTTP/2: graceful shutdown.
+end note
+router -> open : request the accept loop to close the connection
+
+== New connection ==
+newconn -> verifier : TLS handshake with the same certificate
+verifier -> registry : fingerprint lookup
+registry --> verifier : not active
+verifier --> newconn : TLS alert, handshake rejected
+
+== Registry failure ==
+open -> router : next request
+router -> registry : fingerprint lookup
+registry --> router : no answer (error or busy)
+router --> open : 503 Service Unavailable, connection closed
+newconn -> verifier : TLS handshake
+verifier -> registry : fingerprint lookup
+registry --> verifier : no answer
+verifier --> newconn : handshake rejected (fail closed)
+note over registry
+  A registry failure is not a revocation:
+  the answer is 503, and the client should retry.
+end note
+@enduml

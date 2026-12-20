@@ -1,0 +1,17 @@
+[package]
+name = "burrow-pki"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+rcgen.workspace = true
+time.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+pem.workspace = true
