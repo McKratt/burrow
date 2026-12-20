@@ -27,6 +27,12 @@ fn photo(seed: &str) -> Photo {
     Photo { bytes, hash }
 }
 
+/// Handshakes never wait for a registry slot, so a device opening eight connections at once
+/// needs a per-device lookup cap of eight.
+fn eight_concurrent_connections(limits: &mut Limits) {
+    limits.max_registry_lookups_per_device = 8;
+}
+
 const TAKEN: &str = "2024-05-17T10:00:00+02:00";
 
 struct Env {
@@ -443,7 +449,7 @@ async fn a_different_photo_with_the_same_name_gets_a_numbered_suffix() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn different_photos_with_one_name_uploaded_concurrently_all_survive() {
-    let env = Env::new().await;
+    let env = Env::with_limits(eight_concurrent_connections).await;
     let photos: Vec<Photo> = (0..8).map(|i| photo(&format!("race {i}"))).collect();
     let tasks: Vec<_> = photos
         .iter()
@@ -465,7 +471,7 @@ async fn different_photos_with_one_name_uploaded_concurrently_all_survive() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_same_photo_uploaded_concurrently_leaves_one_file_and_one_row() {
-    let env = Env::new().await;
+    let env = Env::with_limits(eight_concurrent_connections).await;
     let p = photo("twins");
     let tasks: Vec<_> = (0..8)
         .map(|i| env.put_task(&env.fx.alice, &p, &format!("twin-{i}.jpg")))

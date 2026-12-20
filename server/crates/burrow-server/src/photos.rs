@@ -192,6 +192,7 @@ pub struct Photos {
     max_writes_per_user: usize,
     max_share_ops_per_user: usize,
     io_timeout: Duration,
+    max_upload: Duration,
     users: Mutex<HashMap<i64, Arc<UserSlots>>>,
     share_ops: Arc<Semaphore>,
     /// Uploads being written, all users together (see `Limits::max_writes`).
@@ -262,6 +263,7 @@ impl Photos {
             max_writes_per_user: limits.max_writes_per_user,
             max_share_ops_per_user: limits.max_share_ops_per_user,
             io_timeout: limits.io_timeout(),
+            max_upload: limits.max_upload(),
             users: Mutex::new(HashMap::new()),
             share_ops: Arc::new(Semaphore::new(limits.max_share_ops)),
             writers: Arc::new(Semaphore::new(limits.max_writes)),
@@ -458,11 +460,17 @@ impl Photos {
             write_photo(&job, rx)
         });
 
+        // The per-frame timeout alone lets a client that sends one byte just before each
+        // timeout keep its writer and share slots for ever, so the whole upload also has a
+        // deadline. It is long by design (`max_upload_secs`): a large photo on a slow link must
+        // be able to finish, and a minimum transfer rate would reject honest slow clients.
+        let deadline = Instant::now() + self.max_upload;
         let mut received = 0u64;
         let streamed = loop {
             // A client that stops sending must not hold the writer's slots for ever: HTTP/2
             // has no idle timeout per stream, only per connection.
-            let frame = match timeout(self.io_timeout, body.frame()).await {
+            let wait = (Instant::now() + self.io_timeout).min(deadline);
+            let frame = match timeout_at(wait, body.frame()).await {
                 Err(_elapsed) => break Err(PhotoError::SlowClient),
                 Ok(None) => break Ok(()),
                 Ok(Some(Ok(frame))) => frame,
@@ -471,6 +479,9 @@ impl Photos {
             let Ok(data) = frame.into_data() else {
                 continue;
             };
+            if Instant::now() >= deadline {
+                break Err(PhotoError::SlowClient);
+            }
             received += data.len() as u64;
             if received > self.max_photo_bytes {
                 break Err(PhotoError::TooLarge);
@@ -1614,6 +1625,45 @@ pub(crate) mod tests {
             Ok(PutOutcome::Created)
         );
         drop(stalled);
+    }
+
+    #[tokio::test]
+    async fn a_client_trickling_bytes_is_cut_off_at_the_total_upload_deadline() {
+        let h = harness_with(|l| {
+            l.io_timeout_secs = 10;
+            l.max_upload_secs = 1;
+            l.max_writes_per_user = 1;
+            l.max_writes = 1;
+            l.max_share_ops = 2;
+            l.max_share_ops_per_user = 2;
+        });
+        let written = count_written_chunks(&h);
+        // A byte every 200 ms never trips the 10 s silence timeout, but never finishes either.
+        let bytes = vec![b'x'; 1000];
+        let (tx, upload) = start_trickling_upload(&h, h.alice, &bytes, "a.jpg");
+        let feeder = feed_slowly(tx, bytes, Duration::from_millis(200));
+        let started = Instant::now();
+        assert_eq!(upload.await.unwrap(), Err(PhotoError::SlowClient));
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(1) && took < Duration::from_secs(5),
+            "{took:?}"
+        );
+        assert!(
+            written.load(Ordering::SeqCst) >= 1,
+            "the upload really started"
+        );
+        assert!(
+            tree(&h.alice_share).is_empty(),
+            "{:?}",
+            tree(&h.alice_share)
+        );
+        // Every slot came back: the next upload goes through at once.
+        assert_eq!(
+            put(&h, h.alice, b"next", "n.jpg").await,
+            Ok(PutOutcome::Created)
+        );
+        feeder.abort();
     }
 
     #[tokio::test]

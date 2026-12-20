@@ -236,6 +236,48 @@ mod tests {
     }
 
     #[test]
+    fn the_verifier_answers_at_once_when_the_lookup_cap_is_saturated() {
+        let cert = CertificateDer::from(vec![1u8, 2, 3]);
+        let (_dir, registry) = registry_with_device(&cert);
+        let registry = registry.with_max_lookups(1);
+        let held = registry.lookups.clone().try_acquire_owned().unwrap();
+        // It runs on an async worker: it must neither sleep nor poll for a slot.
+        let started = std::time::Instant::now();
+        assert!(registry_allows(&registry, &cert, UnixTime::now()).is_err());
+        assert!(
+            started.elapsed() < crate::registry::LOOKUP_WAIT / 10,
+            "{:?}",
+            started.elapsed()
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn a_device_at_its_lookup_cap_cannot_make_another_handshake_fail() {
+        let flooder = CertificateDer::from(vec![1u8, 2, 3]);
+        let other = CertificateDer::from(vec![4u8, 5, 6]);
+        let (_dir, registry) = registry_with_device(&flooder);
+        let bob = registry.insert_user("bob", "/srv/bob").unwrap();
+        registry
+            .insert_device(
+                &burrow_pki::fingerprint(&other),
+                bob,
+                "phone",
+                0,
+                crate::registry::unix_now() + 1000,
+            )
+            .unwrap();
+        let registry = registry.with_max_lookups(3).with_max_lookups_per_device(2);
+        let flooder_print = burrow_pki::fingerprint(&flooder);
+        let _in_flight = [
+            registry.try_slots(&flooder_print).unwrap(),
+            registry.try_slots(&flooder_print).unwrap(),
+        ];
+        assert!(registry_allows(&registry, &flooder, UnixTime::now()).is_err());
+        assert!(registry_allows(&registry, &other, UnixTime::now()).is_ok());
+    }
+
+    #[test]
     fn an_unknown_device_is_rejected() {
         let (_dir, registry) = registry_with_device(&CertificateDer::from(vec![1u8, 2, 3]));
         let stranger = CertificateDer::from(vec![9u8, 9, 9]);

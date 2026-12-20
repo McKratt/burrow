@@ -108,7 +108,8 @@ impl Server {
             Err(err) => tracing::warn!(error = %err, "could not raise the open files limit"),
         }
         let registry = Registry::new(config.database.clone())
-            .with_max_lookups(config.limits.max_registry_lookups);
+            .with_max_lookups(config.limits.max_registry_lookups)
+            .with_max_lookups_per_device(config.limits.max_registry_lookups_per_device);
         registry.require_existing()?;
         registry.migrate()?;
         let tls = server_config(config, registry.clone())?;

@@ -67,6 +67,14 @@ pub struct Limits {
     /// for three such phases in a row, so `3 * io_timeout_secs + 5` must be below
     /// `idle_timeout_secs`, or the client would see a reset instead of the 503. Default 10.
     pub io_timeout_secs: u64,
+    /// Seconds an upload may take in total, from the first byte it waits for to the last one
+    /// received. `io_timeout_secs` only bounds the silence between two chunks, so without this
+    /// a client sending one byte just before each timeout would keep its writer and share
+    /// slots for ever. Past the deadline the upload is answered with a 408 and its temporary
+    /// file is deleted. The default is long on purpose: a large photo on a slow link is a
+    /// legitimate upload, and a short deadline would make it impossible to ever finish. Must
+    /// be greater than `io_timeout_secs`. Default 3600.
+    pub max_upload_secs: u64,
     /// Blocking operations on one user's share at once (reads and writes, hung ones included);
     /// extra requests wait, then get a 503. At most `max_share_ops`. Default 8.
     pub max_share_ops_per_user: usize,
@@ -77,6 +85,11 @@ pub struct Limits {
     /// once, for requests and handshakes together; extra ones wait briefly, then are
     /// refused with a 503 or a failed handshake. At most 128. Default 16.
     pub max_registry_lookups: usize,
+    /// Registry lookups one device (certificate fingerprint) may have running at once, so a
+    /// single device flooding requests or handshakes cannot take every `max_registry_lookups`
+    /// slot and starve the others. A device over its cap is refused at once (503, or a failed
+    /// handshake) without waiting. Must be less than `max_registry_lookups`. Default 4.
+    pub max_registry_lookups_per_device: usize,
 }
 
 /// Silence an upload can add up to, in units of `io_timeout_secs` (see that key).
@@ -104,9 +117,11 @@ impl Default for Limits {
             max_writes_per_user: 4,
             max_writes: 16,
             io_timeout_secs: 10,
+            max_upload_secs: 3600,
             max_share_ops_per_user: 8,
             max_share_ops: 64,
             max_registry_lookups: 16,
+            max_registry_lookups_per_device: 4,
         }
     }
 }
@@ -132,6 +147,11 @@ impl Limits {
         Duration::from_secs(self.io_timeout_secs)
     }
 
+    #[must_use]
+    pub fn max_upload(&self) -> Duration {
+        Duration::from_secs(self.max_upload_secs)
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         let checks = [
             ("max_photo_bytes", self.max_photo_bytes == 0),
@@ -153,6 +173,11 @@ impl Limits {
             ("max_share_ops", self.max_share_ops == 0),
             ("max_writes", self.max_writes == 0),
             ("max_registry_lookups", self.max_registry_lookups == 0),
+            ("max_upload_secs", self.max_upload_secs == 0),
+            (
+                "max_registry_lookups_per_device",
+                self.max_registry_lookups_per_device == 0,
+            ),
         ];
         if let Some((key, _)) = checks.iter().find(|(_, zero)| *zero) {
             return Err(ConfigError::Invalid(format!(
@@ -180,6 +205,16 @@ impl Limits {
                 "max_registry_lookups",
                 self.max_registry_lookups > MAX_REGISTRY_LOOKUPS_LIMIT,
                 format!("at most {MAX_REGISTRY_LOOKUPS_LIMIT}"),
+            ),
+            (
+                "max_upload_secs",
+                self.max_upload_secs <= self.io_timeout_secs,
+                "greater than limits.io_timeout_secs".to_owned(),
+            ),
+            (
+                "max_registry_lookups_per_device",
+                self.max_registry_lookups_per_device >= self.max_registry_lookups,
+                "less than limits.max_registry_lookups".to_owned(),
             ),
             (
                 "max_share_ops_per_user",
@@ -305,6 +340,8 @@ mod tests {
         assert_eq!(cfg.limits.max_share_ops, 64);
         assert_eq!(cfg.limits.max_writes, 16);
         assert_eq!(cfg.limits.max_registry_lookups, 16);
+        assert_eq!(cfg.limits.max_registry_lookups_per_device, 4);
+        assert_eq!(cfg.limits.max_upload_secs, 3600);
         assert_eq!(cfg.storage_root, std::path::PathBuf::from("/srv/burrow"));
     }
 
@@ -328,6 +365,8 @@ mod tests {
             max_share_ops = 9
             max_writes = 4
             max_registry_lookups = 3
+            max_registry_lookups_per_device = 2
+            max_upload_secs = 30
             "#
         );
         let cfg = Config::parse(&text).unwrap();
@@ -346,6 +385,8 @@ mod tests {
         assert_eq!(cfg.limits.max_share_ops, 9);
         assert_eq!(cfg.limits.max_writes, 4);
         assert_eq!(cfg.limits.max_registry_lookups, 3);
+        assert_eq!(cfg.limits.max_registry_lookups_per_device, 2);
+        assert_eq!(cfg.limits.max_upload(), Duration::from_secs(30));
     }
 
     #[test]
@@ -387,6 +428,8 @@ mod tests {
             "max_share_ops",
             "max_writes",
             "max_registry_lookups",
+            "max_registry_lookups_per_device",
+            "max_upload_secs",
         ] {
             let err = Config::parse(&format!("{MINIMAL}\n[limits]\n{key} = 0\n")).unwrap_err();
             assert!(err.to_string().contains(key), "{key}: {err}");
@@ -476,6 +519,40 @@ mod tests {
         ] {
             let err = parse(writes_user, ops_user, ops, writes).unwrap_err();
             assert!(err.to_string().contains(key), "{case}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_upload_deadline_must_exceed_the_io_timeout() {
+        let parse = |io: u64, upload: u64| {
+            Config::parse(&format!(
+                "{MINIMAL}\n[limits]\nio_timeout_secs = {io}\nidle_timeout_secs = 600\n\
+                 max_upload_secs = {upload}\n"
+            ))
+        };
+        assert!(parse(10, 11).is_ok());
+        for (io, upload) in [(10, 10), (10, 9), (10, 1)] {
+            let err = parse(io, upload).unwrap_err();
+            assert!(err.to_string().contains("max_upload_secs"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_per_device_lookup_cap_must_be_below_the_global_one() {
+        let parse = |global: u64, per_device: u64| {
+            Config::parse(&format!(
+                "{MINIMAL}\n[limits]\nmax_registry_lookups = {global}\n\
+                 max_registry_lookups_per_device = {per_device}\n"
+            ))
+        };
+        assert!(parse(5, 4).is_ok());
+        assert!(parse(2, 1).is_ok());
+        for (global, per_device) in [(4, 4), (4, 5), (1, 1)] {
+            let err = parse(global, per_device).unwrap_err();
+            assert!(
+                err.to_string().contains("max_registry_lookups_per_device"),
+                "{err}"
+            );
         }
     }
 

@@ -7,16 +7,17 @@
 //! as a rejection.
 
 use std::{
+    collections::HashMap,
     fmt, fs, io,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use rusqlite_migration::{M, Migrations};
-use tokio::sync::{Semaphore, TryAcquireError};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Longest a handshake-time lookup may wait for a busy database. The lookup
 /// blocks a runtime worker, so this stays small; a timeout is a rejection.
@@ -27,6 +28,8 @@ const READ_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 pub(crate) const LOOKUP_WAIT: Duration = Duration::from_millis(250);
 /// Registry lookups in flight when nothing was configured (the server sets the real cap).
 const DEFAULT_MAX_LOOKUPS: usize = 16;
+/// The same for one device (the server sets the real cap).
+const DEFAULT_MAX_LOOKUPS_PER_DEVICE: usize = 4;
 
 /// Why a gated lookup produced no answer. Both mean "deny", but only the second is a fault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +238,87 @@ pub(crate) fn require_private_directory(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A slot count per device, so one device cannot take every lookup slot.
+#[derive(Debug)]
+struct DeviceCaps {
+    max: usize,
+    /// Only devices with a lookup running or waiting have an entry.
+    slots: Mutex<HashMap<String, Arc<Semaphore>>>,
+}
+
+/// One in-flight lookup of one device; the slot goes back when this is dropped, panics included.
+#[derive(Debug)]
+struct DeviceSlot {
+    caps: Arc<DeviceCaps>,
+    fingerprint: String,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl DeviceCaps {
+    fn semaphore(&self, fingerprint: &str) -> Arc<Semaphore> {
+        self.slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(fingerprint.to_owned())
+            .or_insert_with(|| Arc::new(Semaphore::new(self.max)))
+            .clone()
+    }
+
+    fn slot(self: &Arc<Self>, fingerprint: &str, permit: OwnedSemaphorePermit) -> DeviceSlot {
+        DeviceSlot {
+            caps: self.clone(),
+            fingerprint: fingerprint.to_owned(),
+            permit: Some(permit),
+        }
+    }
+
+    /// The device's slot if one is free right now.
+    fn try_take(self: &Arc<Self>, fingerprint: &str) -> Result<DeviceSlot, LookupError> {
+        match self.semaphore(fingerprint).try_acquire_owned() {
+            Ok(permit) => Ok(self.slot(fingerprint, permit)),
+            Err(_) => {
+                self.forget_if_idle(fingerprint);
+                Err(LookupError::Busy)
+            }
+        }
+    }
+
+    /// The device's slot, waiting for one. The caller bounds the wait.
+    async fn take(self: &Arc<Self>, fingerprint: &str) -> Result<DeviceSlot, LookupError> {
+        let semaphore = self.semaphore(fingerprint);
+        let permit = semaphore.acquire_owned().await;
+        match permit {
+            Ok(permit) => Ok(self.slot(fingerprint, permit)),
+            Err(_) => Err(LookupError::Failed),
+        }
+    }
+
+    /// Drop the entry of a device nobody holds or waits on (only the map references it).
+    fn forget_if_idle(&self, fingerprint: &str) {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        if slots
+            .get(fingerprint)
+            .is_some_and(|semaphore| Arc::strong_count(semaphore) == 1)
+        {
+            slots.remove(fingerprint);
+        }
+    }
+}
+
+impl Drop for DeviceSlot {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        self.caps.forget_if_idle(&self.fingerprint);
+    }
+}
+
+/// What one lookup holds until it really ends: its device's slot, then a global one.
+#[derive(Debug)]
+pub(crate) struct LookupSlots {
+    _device: DeviceSlot,
+    _global: OwnedSemaphorePermit,
+}
+
 /// Handle on the registry file. Cheap to clone: it only holds the path.
 #[derive(Debug, Clone)]
 pub struct Registry {
@@ -242,6 +326,8 @@ pub struct Registry {
     /// Slots for gated lookups, shared by every clone: each lookup opens its own SQLite
     /// connection, so this bounds the file descriptors the identity checks can use.
     pub(crate) lookups: Arc<Semaphore>,
+    /// Per-device share of those slots, shared by every clone.
+    per_device: Arc<DeviceCaps>,
 }
 
 impl Registry {
@@ -250,7 +336,42 @@ impl Registry {
         Self {
             path,
             lookups: Arc::new(Semaphore::new(DEFAULT_MAX_LOOKUPS)),
+            per_device: Self::device_caps(DEFAULT_MAX_LOOKUPS_PER_DEVICE),
         }
+    }
+
+    fn device_caps(max: usize) -> Arc<DeviceCaps> {
+        Arc::new(DeviceCaps {
+            max,
+            slots: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The same registry where one device may have `max` gated lookups at once, shared by
+    /// its clones. Keep it below the global cap, or one device can still take every slot.
+    #[must_use]
+    pub fn with_max_lookups_per_device(mut self, max: usize) -> Self {
+        self.per_device = Self::device_caps(max);
+        self
+    }
+
+    /// Without waiting: the device's slot, then a global one. Either missing is `Busy`.
+    pub(crate) fn try_slots(&self, fingerprint: &str) -> Result<LookupSlots, LookupError> {
+        let device = self.per_device.try_take(fingerprint)?;
+        let global = self
+            .lookups
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| LookupError::Busy)?;
+        Ok(LookupSlots {
+            _device: device,
+            _global: global,
+        })
+    }
+
+    #[cfg(test)]
+    fn devices_in_flight(&self) -> usize {
+        self.per_device.slots.lock().unwrap().len()
     }
 
     /// The same registry with its own cap of `max` gated lookups at once, shared by its clones.
@@ -271,13 +392,33 @@ impl Registry {
         fingerprint: &str,
         now: i64,
     ) -> Result<Option<AuthenticatedUser>, LookupError> {
-        let slot = tokio::time::timeout(LOOKUP_WAIT, self.lookups.clone().acquire_owned())
-            .await
-            .map_err(|_| LookupError::Busy)?
-            .map_err(|_| LookupError::Failed)?;
+        // The device's own slot first, then a global one, within one short wait. A device at
+        // its cap queues behind its own lookups only: it holds no global slot while it waits.
+        let slots = tokio::time::timeout(LOOKUP_WAIT, async {
+            let device = self.per_device.take(fingerprint).await?;
+            let global = self
+                .lookups
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| LookupError::Failed)?;
+            Ok(LookupSlots {
+                _device: device,
+                _global: global,
+            })
+        })
+        .await;
+        let slots = match slots {
+            Ok(slots) => slots?,
+            Err(_elapsed) => {
+                // The abandoned wait may have been the last reference to the device's entry.
+                self.per_device.forget_if_idle(fingerprint);
+                return Err(LookupError::Busy);
+            }
+        };
         let (registry, fingerprint) = (self.clone(), fingerprint.to_owned());
         tokio::task::spawn_blocking(move || {
-            let _slot = slot;
+            let _slots = slots;
             registry.lookup_device(&fingerprint, now)
         })
         .await
@@ -285,7 +426,8 @@ impl Registry {
         .map_err(|_| LookupError::Failed)
     }
 
-    /// The same for a caller that is already on a blocking thread, such as the TLS verifier.
+    /// The same for the TLS verifier, which runs on an async worker and so must never wait:
+    /// no free slot (the device's or a global one) is `Busy` at once, and the handshake fails.
     ///
     /// # Errors
     ///
@@ -295,16 +437,7 @@ impl Registry {
         fingerprint: &str,
         now: i64,
     ) -> Result<Option<AuthenticatedUser>, LookupError> {
-        let deadline = Instant::now() + LOOKUP_WAIT;
-        let _slot = loop {
-            match self.lookups.try_acquire() {
-                Ok(slot) => break slot,
-                Err(TryAcquireError::NoPermits) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => return Err(LookupError::Busy),
-            }
-        };
+        let _slots = self.try_slots(fingerprint)?;
         self.lookup_device(fingerprint, now)
             .map_err(|_| LookupError::Failed)
     }
@@ -1266,37 +1399,24 @@ mod tests {
     }
 
     #[test]
-    fn the_blocking_lookup_waits_briefly_for_a_free_slot_then_fails_closed() {
+    fn the_blocking_lookup_never_waits_when_the_cap_is_saturated() {
         let (_dir, registry) = fresh();
         with_device(&registry, "aa");
         let registry = registry.with_max_lookups(1);
         let held = registry.lookups.clone().try_acquire_owned().unwrap();
-        let started = std::time::Instant::now();
-        let busy = registry.lookup_device_limited_blocking("aa", NOW);
-        assert!(matches!(busy, Err(LookupError::Busy)));
-        let waited = started.elapsed();
-        assert!(
-            waited >= LOOKUP_WAIT / 2 && waited < LOOKUP_WAIT * 8,
-            "{waited:?}"
-        );
-        drop(held);
-        let user = registry.lookup_device_limited_blocking("aa", NOW).unwrap();
-        assert!(user.is_some());
-    }
-
-    #[test]
-    fn a_blocking_lookup_gets_a_slot_that_frees_up_within_the_wait() {
-        let (_dir, registry) = fresh();
-        with_device(&registry, "aa");
-        let registry = registry.with_max_lookups(1);
-        let held = registry.lookups.clone().try_acquire_owned().unwrap();
+        // A slot that frees up a moment later must not matter: the handshake never waits.
         let release = std::thread::spawn(move || {
             std::thread::sleep(LOOKUP_WAIT / 5);
             drop(held);
         });
+        let started = std::time::Instant::now();
+        let busy = registry.lookup_device_limited_blocking("aa", NOW);
+        assert!(matches!(busy, Err(LookupError::Busy)));
+        let waited = started.elapsed();
+        assert!(waited < LOOKUP_WAIT / 10, "{waited:?}");
+        release.join().unwrap();
         let user = registry.lookup_device_limited_blocking("aa", NOW).unwrap();
         assert!(user.is_some());
-        release.join().unwrap();
     }
 
     #[tokio::test]
@@ -1315,6 +1435,147 @@ mod tests {
             registry.lookup_device_limited("unknown", NOW).await,
             Ok(None)
         ));
+    }
+
+    fn two_devices() -> (tempfile::TempDir, Registry) {
+        let (dir, registry) = fresh();
+        with_device(&registry, "aa");
+        let bob = registry.insert_user("bob", "/srv/bob").unwrap();
+        registry
+            .insert_device("bb", bob, "phone", NOW - 10, NOW + 100)
+            .unwrap();
+        (dir, registry)
+    }
+
+    #[tokio::test]
+    async fn a_device_cannot_run_more_lookups_than_its_own_cap_and_the_handshake_is_refused_at_once()
+     {
+        let (_dir, registry) = two_devices();
+        let registry = registry.with_max_lookups(8).with_max_lookups_per_device(2);
+        let held = [
+            registry.try_slots("aa").unwrap(),
+            registry.try_slots("aa").unwrap(),
+        ];
+        assert!(matches!(registry.try_slots("aa"), Err(LookupError::Busy)));
+        // The handshake never waits.
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            registry.lookup_device_limited_blocking("aa", NOW),
+            Err(LookupError::Busy)
+        ));
+        assert!(
+            started.elapsed() < LOOKUP_WAIT / 10,
+            "{:?}",
+            started.elapsed()
+        );
+        // A request waits briefly for one of the device's own slots, then fails closed.
+        let started = std::time::Instant::now();
+        let busy = registry.lookup_device_limited("aa", NOW).await;
+        assert!(matches!(busy, Err(LookupError::Busy)));
+        assert!(
+            started.elapsed() >= LOOKUP_WAIT / 2,
+            "{:?}",
+            started.elapsed()
+        );
+        drop(held);
+        assert!(
+            registry
+                .lookup_device_limited("aa", NOW)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_a_slot_of_its_own_device_that_frees_up_in_time() {
+        let (_dir, registry) = two_devices();
+        let registry = registry.with_max_lookups(3).with_max_lookups_per_device(1);
+        let held = registry.try_slots("aa").unwrap();
+        let waiting = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.lookup_device_limited("aa", NOW).await }
+        });
+        tokio::time::sleep(LOOKUP_WAIT / 5).await;
+        // While it waits it holds no global slot, so other devices are not squeezed.
+        assert_eq!(registry.lookups.available_permits(), 2);
+        drop(held);
+        assert!(waiting.await.unwrap().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_device_at_its_cap_leaves_the_other_slots_to_other_devices() {
+        let (_dir, registry) = two_devices();
+        let registry = registry.with_max_lookups(3).with_max_lookups_per_device(2);
+        let _flood = [
+            registry.try_slots("aa").unwrap(),
+            registry.try_slots("aa").unwrap(),
+        ];
+        assert_eq!(registry.lookups.available_permits(), 1);
+        // Both the request path and the handshake path still serve the other device.
+        assert!(
+            registry
+                .lookup_device_limited("bb", NOW)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            registry
+                .lookup_device_limited_blocking("bb", NOW)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_device_slot_does_not_hold_a_global_slot() {
+        let (_dir, registry) = two_devices();
+        let registry = registry.with_max_lookups(3).with_max_lookups_per_device(1);
+        let _held = registry.try_slots("aa").unwrap();
+        for _ in 0..5 {
+            assert!(registry.try_slots("aa").is_err());
+        }
+        assert!(registry.lookup_device_limited("aa", NOW).await.is_err());
+        assert_eq!(registry.lookups.available_permits(), 2);
+        // Abandoned waiters leave nothing behind once the holder is gone.
+        drop(_held);
+        assert_eq!(registry.devices_in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn slots_come_back_when_a_lookup_ends_and_nothing_is_kept_for_idle_devices() {
+        let (_dir, registry) = two_devices();
+        let registry = registry.with_max_lookups(3).with_max_lookups_per_device(2);
+        for fingerprint in ["aa", "bb", "unknown"] {
+            registry
+                .lookup_device_limited(fingerprint, NOW)
+                .await
+                .unwrap();
+            registry
+                .lookup_device_limited_blocking(fingerprint, NOW)
+                .unwrap();
+        }
+        assert_eq!(registry.lookups.available_permits(), 3);
+        assert_eq!(registry.devices_in_flight(), 0);
+        // A lookup that cannot run (database gone) gives its slots back too.
+        let missing = Registry::new("/nonexistent-dir/x.sqlite".into());
+        assert!(missing.lookup_device_limited("aa", NOW).await.is_err());
+        assert_eq!(missing.devices_in_flight(), 0);
+    }
+
+    #[test]
+    fn a_device_slot_is_released_when_the_lookup_panics() {
+        let (_dir, registry) = two_devices();
+        let registry = registry.with_max_lookups(3).with_max_lookups_per_device(1);
+        let slots = registry.try_slots("aa").unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _slots = slots;
+            panic!("lookup panicked");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(registry.lookups.available_permits(), 3);
+        assert!(registry.try_slots("aa").is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
