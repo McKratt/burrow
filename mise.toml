@@ -2,7 +2,7 @@
 "aqua:taiki-e/cargo-llvm-cov" = "latest"
 cargo-deny = "latest"
 cmake = "latest"
-rust = { version = "latest", components = ["llvm-tools"] }
+rust = { version = "latest", components = ["rustfmt", "clippy", "llvm-tools"] }
 swift = "latest"
 swiftformat = "latest"
 swiftlint = "latest"
