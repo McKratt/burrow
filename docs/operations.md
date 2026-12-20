@@ -260,6 +260,16 @@ Other points:
 
 There is no command to re-enable a user or a device, and no command to delete one. The project does not document editing the SQLite file by hand. To give a person access again, enroll a new device for that user.
 
+## The admin web UI
+
+`burrow-admin` is an optional web page for the same administration tasks: users, devices, enrollment and, with `--ca-dir`, the CA. Everything it does is also possible with `burrow-server`. It is a separate program with its own HTTPS listener. That listener requires a client certificate from a separate admin CA, and then a password login: the password never replaces the certificate. The UI is an exception to the server's rules in the points listed in [admin-ui.md](admin-ui.md#relation-to-the-servers-rules). The full guide is [admin-ui.md](admin-ui.md). The points that matter day to day:
+
+- **Run it only while you need it.** Start `burrow-admin serve` in a terminal for the task and stop it with Ctrl-C afterwards. A stopped UI cannot be reached, and nothing about it runs in the background. The `burrow-server serve` process does not depend on it. If you run it as a service, that is your own setup: the project does not test a unit for it.
+- **Keep it on the local network.** Never forward its port through a router or put it behind a proxy or a Docker port mapping. The source address check only sees the peer address (see [admin-ui.md](admin-ui.md#security-model-and-limits)).
+- **Start with `--ca-dir` only when you sign or create the CA.** The process then reads `ca.key` while it runs. Restart it without `--ca-dir` when you are done.
+- **Its files** are in the `--state-dir` you chose at `init`: `admin-ca.pem`, `admin-cert.pem` (`0644`), `admin-key.pem` and `admin-auth.json` (`0600`), and the folder `client/` with the admin client certificate (`0644`) and its key (`0600`). The client key should be gone from the server once it is on the admin machine. Back them up with the registry if you want the same password after a restore; they are not encrypted. There is no CA key to back up: `init` never writes it, so no copy of the admin CA can sign anything.
+- **Password and certificates.** Changing the password ends every session. The admin CA, the UI's server certificate and the client certificate are all valid for 365 days. After that nothing connects until you renew. To renew, or to replace a lost admin machine's certificate, stop the UI, delete `admin-ca.pem`, `admin-cert.pem` and `admin-key.pem`, and run `init` again with the same `--config` and `--state-dir`. The password stays. Copy the new files to the admin machine again; the old client certificate stops working. Losing the password means deleting every file `init` created (including `client/admin-client.pem` and `client/admin-client.key`) and running `init` again, which prints a new password and a new CA. See [admin-ui.md](admin-ui.md#security-model-and-limits).
+
 ## Certificate expiry and re-enrollment
 
 | Certificate | Lifetime set by the code | What happens at expiry |

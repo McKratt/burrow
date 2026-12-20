@@ -22,6 +22,10 @@ There is a single process and a single listening socket. Administration commands
 
 The server does not need to know what kind of device is calling. Nothing in the protocol is specific to a platform (see [Future clients](#future-clients)).
 
+## The admin web UI
+
+`burrow-admin` (crate `server/crates/burrow-admin`) is a second program, optional, that runs the administration tasks from a browser. It calls the same `burrow_server::admin` functions as the `burrow-server` commands, so the rules are enforced once. It runs its own HTTPS listener, with a server certificate signed by a separate admin CA (`Burrow admin CA`, whose key is not kept after `init`). The listener requires a client certificate from that admin CA, and then a user name and password. It serves only peers on loopback, private or link-local addresses, and it has no JavaScript. The admin CA is separate from the device CA: a device certificate cannot open the UI, and the admin certificate cannot open the sync API. The server's `serve` listener is unchanged. The details are in [admin-ui.md](admin-ui.md).
+
 ## The path of a request
 
 A connection goes through these stages, in this order. Each stage can refuse the connection, and a refusal never reaches the next stage.
@@ -115,6 +119,7 @@ A device is allowed when its row exists, `revoked_at` is empty, `expires_at` is 
 | Between users | One user's devices versus another user's devices and data. | The user id comes only from the registry lookup of the certificate fingerprint. Every query and every path is derived from it. There is no route that returns photo bytes. |
 | Between the network and the host | All clients versus the admin. | There is no remote administration. Only commands run on the host can create users, sign certificates or revoke devices. |
 | Between the server process and the CA key | The running server versus the signing key. | `serve` never reads `ca.key`. Keep the key on a separate, offline medium if you can (see [security.md](security.md)). |
+| The admin web UI's listener | A browser on the local network, holding the admin client certificate and the password, versus the rest of the network. | The source address check (loopback, private and link-local peers only) before the TLS handshake, then TLS 1.3 with a client certificate from the admin CA, then the password login. It is not part of the device trust boundary: the admin CA is not the device CA, and it does not share the device listener's socket. See [admin-ui.md](admin-ui.md). |
 | The host itself | The admin and anyone with access to the host versus everyone else. | The host is trusted: photos are plain files and the registry and keys are plain files. Protecting them is the host's job. |
 
 ## Future clients

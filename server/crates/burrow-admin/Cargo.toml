@@ -1,0 +1,42 @@
+[package]
+name = "burrow-admin"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "burrow_admin"
+path = "src/lib.rs"
+
+[[bin]]
+name = "burrow-admin"
+path = "src/main.rs"
+
+[dependencies]
+aws-lc-rs.workspace = true
+axum.workspace = true
+burrow-pki.workspace = true
+burrow-server = { path = "../burrow-server", version = "0.1.0" }
+clap.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+percent-encoding.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+rustls = { workspace = true, features = ["tls12"] }
+http-body-util.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
+tower.workspace = true
+x509-parser.workspace = true

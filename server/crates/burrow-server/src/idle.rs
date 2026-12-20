@@ -18,14 +18,15 @@ use tokio::{
     time::{Instant, Sleep, sleep},
 };
 
-pub(crate) struct IdleTimeout<S> {
+pub struct IdleTimeout<S> {
     inner: S,
     timeout: Duration,
     deadline: Pin<Box<Sleep>>,
 }
 
 impl<S> IdleTimeout<S> {
-    pub(crate) fn new(inner: S, timeout: Duration) -> Self {
+    #[must_use]
+    pub fn new(inner: S, timeout: Duration) -> Self {
         Self {
             inner,
             timeout,

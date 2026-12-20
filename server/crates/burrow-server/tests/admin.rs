@@ -10,6 +10,7 @@ use std::{
 
 use burrow_pki::fingerprint;
 use burrow_server::{
+    admin::Enrollment as PreparedEnrollment,
     registry::Registry,
     share_marker::MARKER_FILE_NAME,
     tls::{load_certs, load_private_key},
@@ -836,6 +837,56 @@ fn enroll_sign_refuses_a_ca_that_the_server_would_not_trust() {
         .unwrap_err();
     assert!(err.contains("ca_cert"), "{err}");
     assert!(!Path::new(&enrollment.bundle).exists());
+}
+
+// ---------------------------------------------------------------- enrollment without files
+
+fn prepared(env: &AdminEnv, csr: &str) -> Result<PreparedEnrollment, String> {
+    PreparedEnrollment::prepare_pem(&env.config(), &env.ca_dir, csr, "alice", "phone")
+        .map_err(|err| err.to_string())
+}
+
+#[test]
+fn prepare_pem_shows_the_same_key_fingerprint_as_prepare_on_a_file() {
+    let env = ready();
+    env.add_user("alice");
+    let (_, csr, shown) = AdminEnv::new_device_key();
+    let file = env.write_csr("device.csr", &csr);
+    let from_file =
+        PreparedEnrollment::prepare(&env.config(), &env.ca_dir, &file, "alice", "phone").unwrap();
+    let from_text = prepared(&env, &csr).unwrap();
+    assert_eq!(from_text.key_fingerprint(), from_file.key_fingerprint());
+    assert_eq!(from_text.key_fingerprint(), shown);
+}
+
+#[test]
+fn sign_bundle_registers_the_device_and_returns_leaf_then_ca() {
+    let env = ready();
+    env.add_user("alice");
+    let (key, csr, _) = AdminEnv::new_device_key();
+    let (bundle, enrolled) = prepared(&env, &csr).unwrap().sign_bundle().unwrap();
+    assert!(!bundle.contains("PRIVATE KEY"));
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(bundle.as_bytes())
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(certs.len(), 2, "leaf then CA");
+    assert_eq!(certs[1], env.ca_cert_der());
+    assert_eq!(fingerprint(&certs[0]), enrolled.device_fingerprint);
+    let devices = registry_of(&env).list_devices(None).unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].fingerprint, enrolled.device_fingerprint);
+    assert_eq!(devices[0].expires_at, enrolled.expires_at);
+    assert_eq!(devices[0].label, "phone");
+    drop(key);
+}
+
+#[test]
+fn an_oversize_request_text_is_refused() {
+    let env = ready();
+    env.add_user("alice");
+    let err = prepared(&env, &"A".repeat(20_000)).err().unwrap();
+    assert!(err.contains("too large"), "{err}");
+    assert!(registry_of(&env).list_devices(None).unwrap().is_empty());
 }
 
 // ---------------------------------------------------------------- devices

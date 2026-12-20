@@ -18,7 +18,7 @@ This page describes what the Burrow server protects, against whom, how, and wher
 - **No encryption at rest, by design.** Photos are stored as plain files in each user's share, and the registry and keys are plain files too. Encryption in Burrow is for transport only. Reasons: the admin must be able to see, back up, browse and move the files with ordinary tools; the server is self-hosted, so the host is run by the same person who trusts the server with the data; and a key that the server needs in order to read photos at upload time would sit on the same host anyway, so it would add complexity without protecting against anyone who has the host. Protecting the data on disk (full-disk encryption, an encrypted volume, access control on the host and the NAS, backups) is the host's job.
 - **No protection against a compromised or malicious host or admin.** The admin and the host are trusted. See the threat model below.
 - **No end-to-end encryption.** The server sees the photo bytes (it must hash them and store them as files).
-- **No remote administration.** There is no admin API and no admin certificate role. Administration is done by commands on the host.
+- **No remote administration of the sync server.** There is no admin API and no admin certificate role. Administration is done by commands on the host. The one exception is the separate, optional [admin tool](#the-admin-tool-burrow-admin), which is never part of `serve`.
 - **No complete denial-of-service protection.** The server bounds what each connection, device and user can consume, but a determined attacker who can reach the port can still degrade it. See [Resource exhaustion](#resource-exhaustion).
 
 ### Assumptions
@@ -117,7 +117,7 @@ The server has four routes: `GET /v1/whoami`, `PUT /v1/photos/{sha256}`, `HEAD /
 
 ### Admin visibility
 
-The admin sees all photos through the host: the share folders are ordinary directories, and the CLI lists users and devices. There is no remote admin API and no admin certificate role, so the ability to see everything cannot be reached over the network.
+The admin sees all photos through the host: the share folders are ordinary directories, and the CLI lists users and devices. There is no remote admin API and no admin certificate role on the sync server, so the ability to see everything cannot be reached over the sync network. The optional admin tool is a separate local-network listener with its own limits and shows no photo content (see [the admin tool](#the-admin-tool-burrow-admin)).
 
 Isolation between users is enforced by the server process, not by the operating system. One service account owns every share, so a bug in the server, or any account that can read that account's files, can read every user's photos. This is why the host must be trusted and its access controlled.
 
@@ -214,6 +214,65 @@ Failures are answered with an empty body and a status code only, so the server d
 - **What is stored.** The registry holds user names, device labels, fingerprints, photo hashes and relative paths. This is the data the server needs to work, and it stays on the host.
 - **What commands print.** Administration commands print what the admin asked for (user names, fingerprints) to the admin's terminal. They log nothing.
 - **What a device learns.** `GET /v1/whoami` returns the caller's own user name and device fingerprint, nothing else.
+
+## The admin tool (`burrow-admin`)
+
+`burrow-admin` is an optional web UI for the admin, a separate binary started by hand. It is a deliberate, narrow exception that the owner approved on 2026-12-20, recorded in `CLAUDE.md`. It has a password login and a network-reachable administration surface, which the server's rules do not allow. Its listener does require a client certificate, from a dedicated admin CA that is separate from the device CA. `burrow-server serve` and its mTLS listener are unchanged, and `burrow-server` does not depend on the tool. How to install and use it is in [admin-ui.md](admin-ui.md).
+
+The UI has three layers, checked in this order: the source address (loopback, private and link-local peers only, before the handshake), an admin client certificate in the TLS handshake, and the password login. The password is a second factor and never replaces the certificate: if the admin machine is stolen, the certificate alone must not be enough.
+
+### What it protects, and against whom
+
+The UI runs the same administration functions as the CLI (users, devices, enrollment, CA), so the registry rules are enforced once. It shows no photo or contact content and cannot start or stop `serve` or edit its configuration. It does not change what the sync API accepts: the admin password and the admin certificate open nothing on the sync port, and a device certificate opens nothing in the UI, because the two CAs are separate.
+
+| Actor | What they can do | What they cannot do |
+|---|---|---|
+| **Stranger on the internet** | Nothing: a connection from an address that is not loopback, private or link-local is dropped before the TLS handshake. | Reach a page, as long as the tool is not port-forwarded and the source address the server sees is the real one (see the limits below). |
+| **Other host on the local network** | Open TCP connections and start TLS handshakes. | Get any page: without a certificate signed by the admin CA the handshake fails with a TLS alert, and no HTTP byte is read. |
+| **Holder of the admin certificate, without the password** (for example a stolen admin machine) | Load the login page and guess the password within the throttle. | Get past login without the password. Do anything else without a session, a CSRF token and, for sensitive actions, the password again. |
+| **Whoever learns the admin password and holds the admin certificate** | Everything the UI offers: add and disable users, revoke devices and, if started with `--ca-dir`, create the CA, issue a server certificate and sign a device certificate for any user. | Read photos through the tool (it has no such page). They can still enrol their own device, which then uploads into a user's share, and that is the main risk below. |
+| **Compromised host** | Everything, as for the sync server (see the threat model above). | Nothing is protected from this actor. |
+
+### The CA key risk
+
+The sync server is built so that an attacker who breaks into it cannot mint device certificates: `serve` never reads the CA key, and enrollment is offline. The admin tool can weaken this on purpose. If it is started with `--ca-dir`, the device CA key is readable by a process that serves a page on the network, which needs the admin certificate and the password. Whoever gets into the UI in that mode can sign a certificate for a device they control, under any active user, and that device is then accepted by the sync server. Anyone who holds both the admin certificate and the password gets this power. Admin access to the UI is therefore equivalent to the ability to enrol devices, which is the ability to upload into every user's share (there is still no route that returns photo bytes, see [No route returns photo bytes](#no-route-returns-photo-bytes)).
+
+Mitigations:
+
+- **CA operations are off by default.** Without `--ca-dir`, the CA and enrollment pages only say how to enable them, and no operation reads the CA key. Start the tool with `--ca-dir` only while enrolling, and restart it without the flag afterwards. The best practice stays the offline CLI with the CA key on removable media.
+- **The key is read per operation** and is not kept in the tool's memory between requests. The tool runs as the OS user that owns the registry and the `0600` key and adds no privilege.
+- **Enrollment keeps its confirmation.** The admin types the key fingerprint shown on the device. The server compares it, the computed value is never sent to the browser, and a mismatch consumes the pending enrollment. The signed bundle holds no secret and is returned in the response, with no temporary file.
+- **The password is asked again** for every sensitive action: signing an enrollment, creating the CA, issuing a server certificate, disabling a user and revoking a device.
+
+### Mitigations built in
+
+- **Password storage.** PBKDF2-HMAC-SHA256, 600 000 iterations, random 16-byte salt, from `aws-lc-rs` (already a dependency). The comparison is constant time. Only the hash is stored, in `admin-auth.json` with mode `0600`, written atomically and never overwritten by `init`.
+- **Initial password.** Generated by `burrow-admin init` and printed once on the terminal. Until it is changed, every page except the change-password form redirects to it. A new password has at least 12 characters and must differ from the initial one. A change ends every session.
+- **Login lockout.** Failed logins are delayed (1 s, doubling up to 8 s) and, after 5 in a row, locked for 5 minutes. The count is global, because there is one account. The answer does not say whether the user name or the password was wrong.
+- **Per-session re-authentication limit.** Three wrong password confirmations in a row end the session. This counter is separate from the login lockout, so a host that fails logins on the network cannot lock out the admin who is already logged in.
+- **CSRF.** Every state-changing action is a `POST` form with a per-session random token. When a request carries an `Origin` header, it must match the `Host`.
+- **Session cookie.** `__Host-sid`, with `HttpOnly`, `Secure`, `SameSite=Strict` and `Path=/`, so a browser accepts it only over HTTPS and with no `Domain`. The id is random (256 bits). Sessions are kept in memory only (a restart logs everybody out), expire after 15 minutes idle and 8 hours in all.
+- **Response headers.** `Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `Cache-Control: no-store` and `Strict-Transport-Security`. Every dynamic value is HTML-escaped by one function.
+- **No JavaScript.** The pages are server-rendered HTML with one stylesheet from the binary, no script, no third-party font or other external resource. The policy above forbids scripts, so an injection bug would not run code in the browser.
+- **Peer-address filter.** Only loopback, private (RFC 1918), link-local, unique-local IPv6 and `::1` peers get a handshake. The decision uses the TCP peer address only.
+- **Admin client certificate.** The handshake requires a client certificate signed by the admin CA, the only trust root of this listener (`WebPkiClientVerifier`, no anonymous client). A certificate from the device CA is refused. The client certificate is ECDSA P-256, valid one year, with the `clientAuth` extended key usage, and it opens nothing on the sync port.
+- **Admin CA without a key on disk.** `init` creates the admin CA in memory, signs the UI's server certificate and one client certificate, and drops the CA key when it ends. Nothing can issue another certificate under this CA, so trusting `admin-ca.pem` on the admin machine adds no power to anyone. Revoking the admin certificate means running `init` again, which replaces the CA.
+- **TLS 1.3 only**, with the same rustls and aws-lc-rs provider as the sync server, no session resumption, and the same connection cap, header and idle timeouts. The handshake timeout is a fixed 60 seconds, because browsers wait for the certificate picker or the keychain prompt in the handshake. The UI's server certificate is signed by the admin CA (ECDSA P-256, one year) and is created by `init`, which prints the CA fingerprint for the admin to compare with the copy of `admin-ca.pem`.
+- **Bounded requests.** A request body is limited to 64 KiB and a form to 32 fields.
+- **Nothing sensitive is logged.** As for the sync server: no user name, label, fingerprint, path or password in any log. The initial password goes to the terminal of `init` only.
+
+### Known limits
+
+- **The source-address check sees only the TCP peer.** Behind a reverse proxy, a port forward, NAT or a container network (Docker's bridge, for example), every client looks like the proxy's private address and passes the filter, so the filter then protects nothing. Do not put the tool behind any of these and do not expose it to the internet. Bind it to a specific local address (`--listen 192.168.1.10:8444`) rather than `0.0.0.0` where you can, and add a firewall rule.
+- **One global login lockout.** Only a holder of the admin certificate can reach the login form, so only that holder can fail five logins and keep the admin locked out for five minutes, again and again. Restarting the tool clears the lockout. The tool does not log peer addresses, so use the firewall's logs to find the source.
+- **A silent peer can hold a connection for 60 seconds.** The admin listener waits up to 60 s for a handshake to finish (a browser may sit on the certificate picker or the keychain prompt), instead of the 10 s of the sync listener. A host on the local network that opens connections and says nothing can therefore fill the connection permits (`max_connections`, 256 by default) for 60 s at a time and keep the admin out. The source-address filter limits who can try; there is no per-address limit. Restarting the tool clears the connections.
+- **Files are not encrypted.** The UI's certificate key, the password hash, the client key (until it is deleted from the server) and the device CA key (when used) are plain files with mode `0600`. Anyone with the host account reads them. The admin CA key is not kept anywhere. The host's protection is the answer, as for the rest of the project.
+- **The client key is generated on the server.** Until the admin copies `client/admin-client.key` to the admin machine and deletes it from the server, the server's disk holds the one key that, with the password, opens the UI. This is a residual risk of keeping the key generation inside `init`.
+- **Browser warning until the CA is trusted.** The browser trusts the UI's certificate only if `admin-ca.pem` is trusted on the admin machine. Otherwise it warns on the first visit. Compare the `admin CA sha256` printed by `init` with the copy of `admin-ca.pem` before you trust it or accept the warning, and accept it only for this address. An admin who clicks through without comparing could be talking to someone else on the network. Trusting the CA is optional and safe, because the CA key no longer exists.
+- **Renewal and revocation are a re-init.** Stop `serve`, delete `admin-ca.pem`, `admin-cert.pem` and `admin-key.pem`, and run `init` again. This replaces the CA, the certificates and the client key, and the old client certificate stops working. The account and its password stay.
+- **The password and the certificate are both needed.** There is no third factor and no per-user admin account. A stolen certificate or key without the password does not open the UI past the login page. Choose a long, unique password.
+- **Sessions end on restart.** The session store, the lockout and the pending enrollment live in memory.
+- **One admin certificate, no revocation list.** There is one client certificate and no way to add another without `init`. There is no revocation list: a lost certificate is cut off by renewing the admin CA (see the bullet above).
 
 ## Supply chain
 

@@ -30,7 +30,7 @@ Commands at the top level:
 | `enroll` | Device enrollment (`sign`). |
 | `devices` | Device management (`list`, `revoke`). |
 
-Every administration command runs on the server host, with read access to the configuration file, the CA directory and the registry. There is no remote administration interface.
+Every administration command runs on the server host, with read access to the configuration file, the CA directory and the registry. There is no remote administration interface on the sync server. The separate, optional `burrow-admin` tool described at the end of this page serves the same operations in a browser on the local network.
 
 ## serve
 
@@ -435,4 +435,122 @@ Example, with the fingerprint shown by `enroll sign` or `devices list`:
 
 ```shell
 burrow-server devices revoke --config /etc/burrow/burrow.toml --fingerprint <64-hex-fingerprint>
+```
+
+## burrow-admin
+
+`burrow-admin` is a second binary, built from the `burrow-admin` crate. It is the web UI for the same administration tasks, started by hand and never part of `serve`. It has two commands, `init` and `serve`. The behaviour of the pages, the first login and the screenshots are in [admin-ui.md](admin-ui.md); the security model and its limits are in [security.md](security.md#the-admin-tool-burrow-admin). It reads the same configuration file as `burrow-server` and takes its settings from it.
+
+The exit codes and the `-h`, `--help` and `-V`, `--version` flags behave as for `burrow-server`; the version line is `burrow-admin 0.1.0`.
+
+Synopsis of the root command, from `burrow-admin --help`:
+
+```text
+Usage: burrow-admin <COMMAND>
+```
+
+| Command | Purpose |
+|---|---|
+| `init` | Create the admin CA, the UI's certificate, the client certificate for the admin machine and the admin account. |
+| `serve` | Run the admin UI. |
+
+### burrow-admin init
+
+Create the admin CA, the UI's server certificate and key, the client certificate and key for the admin machine, and the admin account; print the initial password and the CA fingerprint once.
+
+Synopsis:
+
+```text
+Usage: burrow-admin init --config <CONFIG> --state-dir <STATE_DIR> --san <SAN>...
+```
+
+| Flag | Meaning |
+|---|---|
+| `--config <CONFIG>` | Path to the TOML configuration file of the Burrow server. Required. It is validated, nothing in it is changed. |
+| `--state-dir <STATE_DIR>` | Directory that receives `admin-ca.pem`, `admin-cert.pem`, `admin-key.pem`, `admin-auth.json` and the folder `client/`. Required. |
+| `--san <SAN>...` | DNS name or IP address the admin browses to. Required, at least one. Repeat the flag, or give several values after one flag. |
+
+Behaviour:
+
+- Creates `--state-dir` with mode `0700` if it is missing. It must not be writable by group or others when it exists.
+- Refuses, and changes nothing, if any file it would create already exists. The exception is a renewal: if `admin-auth.json` exists (and is valid) and `admin-ca.pem`, `admin-cert.pem` and `admin-key.pem` are all missing, everything is created again. The account file is not touched, so the password stays, and no password is printed. Stale regular files `client/admin-client.pem` and `client/admin-client.key` are replaced; a symlink or a directory in their place is refused. If only some of the three files are missing, it refuses and changes nothing.
+- Creates the admin CA `Burrow admin CA` (ECDSA P-256, valid for 365 days) in memory. Its private key is never written and is dropped when `init` ends, so no further certificate can be issued under this CA. The CA signs the UI's server certificate (`serverAuth`, the `--san` names, 365 days) and one client certificate (`clientAuth`, subject `CN=Burrow admin`, a new P-256 key made by `init`, 365 days). The admin CA is separate from the device CA of the sync server.
+- On a fresh install, creates a random initial password for the single account `admin`. Only a salted hash of the password is stored.
+- On failure, removes the files it created. On a renewal, the stale `client/admin-client.pem` and `client/admin-client.key` it replaces are deleted before anything is written, and a failure afterwards does not bring them back (the old CA is already gone, so they would no longer work).
+
+Output on a fresh install, on standard output, one line each:
+
+```text
+user: admin
+initial password: <password>
+admin CA sha256: <hex>
+client files: <STATE_DIR>/client
+Copy admin-ca.pem and the client files to the admin machine, then delete admin-client.key from this server.
+This is the only time the password is shown. It must be changed at the first login.
+```
+
+The password is shown once and cannot be shown again. Compare `admin CA sha256` with the CA certificate on the admin machine before you trust it (see [admin-ui.md](admin-ui.md#install)). Exit `1` on failure.
+
+On a renewal the output is instead the CA line, the client files line and the copy line, then:
+
+```text
+The certificates were renewed. The existing password is unchanged and no password is printed.
+```
+
+Files created:
+
+| Path | Mode | Content |
+|---|---|---|
+| `<STATE_DIR>/admin-ca.pem` | `0644` | Admin CA certificate. Public. The only trust root of the UI listener. Its key is not written. |
+| `<STATE_DIR>/admin-cert.pem` | `0644` | UI server certificate, signed by the admin CA. |
+| `<STATE_DIR>/admin-key.pem` | `0600` | Private key of the UI server certificate. |
+| `<STATE_DIR>/admin-auth.json` | `0600` | PBKDF2 password hash and the first-login flag. |
+| `<STATE_DIR>/client/` | `0700` when `init` creates it | The folder to copy to the admin machine. An existing folder that group and others cannot write to is accepted as it is. |
+| `<STATE_DIR>/client/admin-client.pem` | `0644` | Client certificate (`clientAuth`), signed by the admin CA. |
+| `<STATE_DIR>/client/admin-client.key` | `0600` | Client private key, as a SEC1 PEM (`EC PRIVATE KEY`). Delete it from the server after copying it. |
+
+Example:
+
+```shell
+burrow-admin init --config /etc/burrow/burrow.toml --state-dir /srv/burrow/admin --san 192.0.2.10 --san burrow.local
+```
+
+### burrow-admin serve
+
+Run the admin UI (`init` must have run). Only local-network peers that present a client certificate from the admin CA are served, and they then log in with the password.
+
+Synopsis:
+
+```text
+Usage: burrow-admin serve [OPTIONS] --config <CONFIG> --state-dir <STATE_DIR> --listen <LISTEN>
+```
+
+| Flag | Meaning |
+|---|---|
+| `--config <CONFIG>` | Path to the TOML configuration file of the Burrow server. Required. Its `[limits]` values apply here, except the handshake timeout (see below). |
+| `--state-dir <STATE_DIR>` | Directory holding what `init` created. Required. |
+| `--listen <LISTEN>` | Address to listen on, for example `192.168.1.10:8444` or `0.0.0.0:8444`. Required. |
+| `--ca-dir <CA_DIR>` | Directory holding `ca.pem` and `ca.key`. Optional: it enables the CA and enrollment pages. Without it those pages are disabled and the CA key is never read. |
+
+Behaviour:
+
+- Refuses to start if `init` was not run (the CA certificate, the server certificate, its key or the account is missing), or if the key file is accessible by group or others.
+- Serves HTTPS with TLS 1.3 only. It requires a client certificate signed by the admin CA during the handshake; a client without one, or with one from another CA, gets no page. A connection from an address that is not loopback, private or link-local is dropped before the TLS handshake.
+- The handshake timeout is a fixed 60 seconds, not `limits.handshake_timeout_secs`, because browsers wait for the certificate picker or the keychain prompt during the handshake. The other `[limits]` values still apply.
+- Serves until Ctrl-C or SIGTERM. Open connections get 10 seconds to finish after the signal. Sessions live in memory, so a restart logs everybody out.
+
+Output, on standard output, once the socket is bound: `listening https://<address>`. Nothing else is printed and nothing is logged. Exit `0` after a clean shutdown, `1` when it cannot start.
+
+Files created: none. The state directory is only read, except that the password hash file is rewritten when the admin changes the password.
+
+Example:
+
+```shell
+burrow-admin serve --config /etc/burrow/burrow.toml --state-dir /srv/burrow/admin --listen 192.0.2.10:8444
+```
+
+To enable the CA and enrollment pages for the time of an enrollment:
+
+```shell
+burrow-admin serve --config /etc/burrow/burrow.toml --state-dir /srv/burrow/admin --listen 192.0.2.10:8444 --ca-dir /srv/burrow/ca
 ```

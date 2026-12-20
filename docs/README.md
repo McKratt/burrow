@@ -16,6 +16,7 @@ For what the product does and the shortest path to a running server, start with 
 | [storage.md](storage.md) | Share layout on disk, file and folder modes, the share marker, naming rules and how the registry tables relate to the files. |
 | [api.md](api.md) | The HTTP API: routes, headers, status codes and what each one means. |
 | [operations.md](operations.md) | Running the server day to day: deployment, backups, revoking devices and users, monitoring and upgrades. |
+| [admin-ui.md](admin-ui.md) | The optional admin web UI (`burrow-admin`): install (its admin CA and client certificate, then the password), first login, a tour of every page with screenshots, and its security model and limits. |
 | [troubleshooting.md](troubleshooting.md) | Symptoms, causes and fixes for the errors an admin is most likely to meet. |
 | [development.md](development.md) | Building, testing and checking the code with mise, CI, and how the documentation diagrams are produced. |
 
@@ -29,6 +30,7 @@ For an admin who wants to run a server:
 4. [configuration.md](configuration.md) and [cli.md](cli.md).
 5. [enrollment.md](enrollment.md) and [storage.md](storage.md).
 6. [operations.md](operations.md), then [troubleshooting.md](troubleshooting.md) when something goes wrong.
+7. [admin-ui.md](admin-ui.md), if you prefer a browser to the command line for administration. Read its security model before you run it.
 
 For a contributor:
 
