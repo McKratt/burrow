@@ -33,8 +33,9 @@ allow = [
 confidence-threshold = 0.8
 
 [licenses.private]
-# The workspace crates are not published and carry no license; the project has
-# not chosen one yet. Third-party crates are still checked in full.
+# The workspace crates are not published and are AGPL-3.0-or-later, which the
+# permissive allow list above does not cover. Third-party crates are still
+# checked in full.
 ignore = true
 
 [bans]

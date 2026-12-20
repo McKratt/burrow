@@ -217,6 +217,12 @@ Things to know about this demo: it keeps the CA key on the same host and in the 
 - No certificate revocation list for server certificates, no per-user disk quota (use filesystem quotas) and no per-IP limit before authentication (use a firewall).
 - There are no release binaries, packages or container images.
 
+## License
+
+Burrow is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE). You may use, study, modify and share the code, but any work that includes it, including one offered to users over a network, must be released under the same license with its source code. It cannot go into a closed-source product.
+
+External code contributions are not accepted; see [CONTRIBUTING](CONTRIBUTING.md).
+
 ## Documentation
 
 The [documentation index](docs/README.md) lists every page. In short:
