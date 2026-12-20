@@ -149,7 +149,7 @@ The table covers every status the photo routes can return. The meanings come fro
 | `409 Conflict` | PUT | Every name up to ` (999)` is taken in the target folder. Nothing is written. See [storage.md](storage.md#the-suffix-rule). |
 | `413 Payload Too Large` | PUT, have | A declared `Content-Length`, or the streamed bytes, exceed `max_photo_bytes`. A `have` list longer than `max_hashes_per_have`, or a body larger than the cap for that list, is also refused. |
 | `500 Internal Server Error` | PUT, HEAD, have | A worker task ended unexpectedly (a panic, which is a bug). Nothing is recorded for a PUT. A registry that cannot answer or record is not a `500`: it is a `503`. |
-| `503 Service Unavailable` | all | The share is missing, not mounted, fails its marker check or is read-only. Or the registry gave no answer to the per-request device check (every route), to a lookup done while handling a photo (finding the share, listing or dropping photo rows), to the re-check at the end of an upload, or to the insert that records the photo (for example a read-only registry file or a full disk under it). Or an operation waited longer than `io_timeout_secs` for a slot or for I/O. The client should retry later. |
+| `503 Service Unavailable` | all | The share is missing, not mounted, fails its marker check or is read-only. Or the registry gave no answer to the per-request device check (every route), to a lookup done while handling a photo (finding the share, listing or dropping photo rows), to the re-check at the end of an upload, or to the insert that records the photo (for example a read-only registry file or a full disk under it). Or a read (HEAD, have) waited longer than `io_timeout_secs` for a share slot, or an operation did not finish within `io_timeout_secs`. Or an upload found no free place: the user's write cap (`max_writes_per_user`), the server-wide write cap (`max_writes`) or a share slot was taken. An upload is never queued: it is refused at once, before its body is read, so a refused HTTP/2 stream cannot stall the other uploads of its connection. The client should retry later, with backoff. |
 | `507 Insufficient Storage` | PUT | The file system is full (`ENOSPC`) or the quota is exhausted (`EDQUOT`). Nothing is kept. |
 
 A PUT that is answered with a status from the table above leaves no file and no registry row behind, with one exception. If the body has been received in full but placing and recording the photo takes longer than `io_timeout_secs`, the server answers `503` while the write keeps running in the background. That write may still finish, so a retry can then get `200` for a photo the first request reported as failed. Retrying is safe in every case, see [storage.md](storage.md#what-happens-after-a-crash).
@@ -171,14 +171,14 @@ Each limit is set in the `[limits]` table of the configuration. The defaults bel
 | Key | Default | Effect |
 | --- | --- | --- |
 | `max_photo_bytes` | 536870912 (512 MiB) | Largest photo. Counted on the bytes actually streamed, so a missing `Content-Length` does not bypass it. |
-| `max_hashes_per_have` | 1000 | Hashes accepted in one `have` request. The body limit for `have` is this value multiplied by 70 bytes, plus 1024 bytes. |
-| `io_timeout_secs` | 10 | Each phase of a storage request (waiting for a slot, a read, a write, a sync) may take this long before `503`. A silent upload client gets `408` after this long. |
+| `max_hashes_per_have` | 1000 | Hashes accepted in one `have` request. The body limit for `have` is this value multiplied by 80 bytes, plus 1024 bytes. |
+| `io_timeout_secs` | 10 | Each phase of a storage request (a read waiting for a share slot, a read, a write, a sync) may take this long before `503`. An upload never waits for a slot. A silent upload client gets `408` after this long. |
 | `max_upload_secs` | 3600 | Longest an upload may take in total. Past it the upload gets `408` and its temporary file is deleted. Must be greater than `io_timeout_secs`. |
 | `idle_timeout_secs` | 60 | A connection with no traffic in either direction for this long is closed. |
 | `max_connections` | 256 | Connections served at once, handshakes included. |
 | `max_connections_per_device` | 8 | Connections one device may hold. Extra ones are closed right after the handshake. |
-| `max_writes_per_user` | 4 | Uploads one user may write at once. |
-| `max_writes` | 16 | Uploads written at once by all users together. |
+| `max_writes_per_user` | 4 | Uploads one user may write at once. A further upload gets `503` at once; retry with backoff. |
+| `max_writes` | 16 | Uploads written at once by all users together. A further upload gets `503` at once; retry with backoff. |
 | `max_share_ops_per_user` | 8 | Blocking share operations one user may run at once. |
 | `max_share_ops` | 64 | Blocking share operations for all users together. |
 | `max_registry_lookups` | 16 | Registry lookups at once, for requests and handshakes together. A request waits up to 250 ms for a slot, then fails closed with `503`. A handshake never waits and is refused at once. |
@@ -186,7 +186,7 @@ Each limit is set in the `[limits]` table of the configuration. The defaults bel
 
 Fixed values, not configurable:
 
-- HTTP/2 allows at most 16 concurrent streams per connection. HTTP/2 uploads are only lightly tested.
+- HTTP/2 allows at most 16 concurrent streams per connection. HTTP/2 uploads are covered by a few integration tests (multi-megabyte bodies and the write caps) but not yet by real phone clients.
 - The blocking thread pool has 512 threads.
 - The configuration must satisfy `3 * io_timeout_secs + 5 < idle_timeout_secs`, or the server refuses to start.
 

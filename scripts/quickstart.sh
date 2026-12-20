@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs the README Quickstart end to end, non-interactively, inside a temporary directory.
 # Usage: scripts/quickstart.sh [path/to/burrow-server]   (or set BURROW_BIN)
-# Touches nothing outside its own temporary directory. Keep it in sync with README.md.
+# Touches nothing outside its own temporary directory. It is a hand-kept copy of the README
+# Quickstart, not generated from it: any change to the README commands must be made here too.
 set -euo pipefail
 
 BURROW="${1:-${BURROW_BIN:-server/target/debug/burrow-server}}"

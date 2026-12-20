@@ -15,7 +15,7 @@ burrow/
 ├── .github/workflows/
 │   └── server.yml             the server CI workflow
 ├── scripts/
-│   ├── quickstart.sh          the README quickstart, run end to end
+│   ├── quickstart.sh          a hand-kept copy of the README Quickstart, run end to end
 │   ├── docs-links.sh          checks links, image links and the .puml/.svg pairing
 │   └── docs-check.sh          docs-links.sh, PlantUML syntax and freshness of docs/img
 ├── docs/                      these pages, the diagrams and their SVG renderings
@@ -98,7 +98,7 @@ The tasks below exist in `mise.toml` at the time of writing.
 | `docs:diagrams` | `plantuml -tsvg -o ../img docs/diagrams/*.puml` | Renders every diagram to `docs/img/*.svg`. Needs PlantUML. Commit the SVG files with the sources. |
 | `docs:links` | `scripts/docs-links.sh` | Every Markdown link between pages and every image link resolves, every `docs/img/*.svg` is used by a page, and every `docs/diagrams/*.puml` has its SVG. It does not need PlantUML, so CI runs it. Anchors (`#section`) are not checked. |
 | `docs:check` | `scripts/docs-check.sh` | Runs `docs:links`, checks the PlantUML syntax of every source, re-renders into a temporary folder and compares each SVG byte for byte with `docs/img`. Fails and lists the stale diagrams. Needs PlantUML, so CI does not run it. |
-| `docs:quickstart` | `scripts/quickstart.sh` with `BURROW_BIN=server/target/debug/burrow-server`, after `server:build` | Runs the README quickstart for real, in a temporary directory. It needs `openssl`, `curl` and `python3`. CI runs it. |
+| `docs:quickstart` | `scripts/quickstart.sh` with `BURROW_BIN=server/target/debug/burrow-server`, after `server:build` | Runs `scripts/quickstart.sh`, which mirrors the README Quickstart, in a temporary directory. It needs `openssl`, `curl` and `python3`. CI runs it. The script is a hand-kept copy of the README commands, not generated from them: any change to the README Quickstart must be mirrored in `scripts/quickstart.sh` by hand, and the other way round, or the task stops testing what the README tells readers to type. The two differ on purpose in a few places: the script uses a temporary directory and a free port instead of `$HOME/burrow-demo` and port 8443, waits for the server to answer instead of sleeping one second, merges some README steps (so it has fewer numbered steps) and checks every result instead of printing it. |
 
 `mise tasks` is the source of truth for this list. The server tests in `server/crates/burrow-server/tests/docs.rs` (run by `server:test`) also fail when a configuration key is missing from [configuration.md](configuration.md) or the usage line of a command is missing from [cli.md](cli.md).
 

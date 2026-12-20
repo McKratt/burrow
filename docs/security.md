@@ -189,8 +189,8 @@ The limits below apply before or after authentication as shown. The defaults are
 | Upload size (`max_photo_bytes`) | 512 MiB | Counted on the bytes actually streamed, not on `Content-Length`. Over it: `413`. |
 | Silent uploader | 10 s (`io_timeout_secs`) | A client that stops sending during an upload gets `408` and gives back its slots. |
 | Total upload time | 3600 s (`max_upload_secs`) | A client that trickles one byte just before each silence timeout still gets `408` and loses its slots after this long. The default is long on purpose, so honest uploads of large photos on slow links can finish; there is no minimum transfer rate. |
-| Share operation slots | 64 global, 8 per user | A blocking share operation holds its slots until its thread really ends, so a hung mount can hold only that many threads and further requests get `503` after the I/O timeout. |
-| Writer slots | 16 global, 4 per user | Slow uploaders cannot take every share slot: some stay free for reads. |
+| Share operation slots | 64 global, 8 per user | A blocking share operation holds its slots until its thread really ends, so a hung mount can hold only that many threads. Further reads get `503` after waiting up to the I/O timeout, and further uploads get `503` at once. |
+| Writer slots | 16 global, 4 per user | Slow uploaders cannot take every share slot: some stay free for reads. An upload over a cap is refused at once, never queued, so a refused upload holds no slot and, under HTTP/2, cannot use the connection's shared receive window to stall the uploads that are being written. |
 | Registry lookup cap | 16 global, 4 per device | Handshakes and requests share it. A request waits at most 250 ms for a slot, then is refused with `503`. A handshake never waits: with no free slot (the device's or a global one) it is refused at once. The per-device cap stops one device from taking every slot. |
 | `have` list size | 1000 hashes | A larger list is refused, and the request body is limited to what that allows. |
 | Blocking thread pool | 512 threads | Fixed. Share operations may use at most half and registry lookups at most a quarter, so they cannot fill it together. |
@@ -232,7 +232,7 @@ Failures are answered with an empty body and a status code only, so the server d
 - There is no per-user disk quota (use file system quotas; a full disk answers `507`) and no per-IP limit before authentication (use a firewall).
 - On SMB/CIFS mounts the file modes are ignored, and anyone with write access to the NAS bypasses isolation. Syncing a folder to disk may be weaker on network shares: the file is placed, only its durability after a crash is weaker.
 - CI runs on Linux with local file systems. The behaviour of the no-replace rename on NFS and SMB is not verified.
-- HTTP/2 uploads are only lightly tested.
+- HTTP/2 uploads are covered by a few integration tests (multi-megabyte bodies and the write caps) but not yet by real phone clients.
 - The CLI has no command to re-enable a user or to delete a user or a device. Disabling and revoking are one-way; the data of a disabled user stays on the share.
 - The share path of a user is fixed when the user is added. Moving a share means editing the registry by hand, which is outside what the tools support.
 

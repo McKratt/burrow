@@ -43,7 +43,7 @@ The binary is `server/target/debug/burrow-server`. Run `server/target/debug/burr
 
 ## Quickstart
 
-This walks through a complete setup in a throwaway directory: a certificate authority, a server certificate, two users, one enrolled device for each of them, an upload by each, a check that neither can see the other's photos, and a check that a client without a certificate is refused. Run it from the repository root, in one terminal, after [Install](#install). Nothing is written outside `$HOME/burrow-demo`, and every step prints what it did. The commands are the same as in [`scripts/quickstart.sh`](scripts/quickstart.sh) (run it with `mise run docs:quickstart`), which checks the results automatically.
+This walks through a complete setup in a throwaway directory: a certificate authority, a server certificate, two users, one enrolled device for each of them, an upload by each, a check that neither can see the other's photos, and a check that a client without a certificate is refused. Run it from the repository root, in one terminal, after [Install](#install). Nothing is written outside `$HOME/burrow-demo`, and every step prints what it did. [`scripts/quickstart.sh`](scripts/quickstart.sh) (run it with `mise run docs:quickstart`) is a hand-kept copy of these commands that checks the results automatically; it uses a temporary directory and a free port instead of `$HOME/burrow-demo` and port 8443.
 
 The steps create files and refuse to overwrite them, so to start again run the cleanup commands at the end first.
 

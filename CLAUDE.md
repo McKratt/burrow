@@ -28,7 +28,7 @@ Tool versions and local build tasks are managed with [mise](https://mise.jdx.dev
 
 The tasks assume the Rust server is in `server/` and the Swift app in `ios/`. If a tool a task needs is missing, do not install it yourself: tell the user so they can add it to `mise.toml`.
 
-Server tasks: `mise run server:check` runs fmt, clippy, tests, coverage and cargo-deny in sequence and is what CI runs; the individual tasks are `server:fmt|lint|test|coverage|audit|build`. The aggregate `build`, `lint`, `test` and `check` tasks also need `ios/`, so use the `server:*` ones until the app exists. Documentation tasks: `docs:diagrams` (render the PlantUML sources), `docs:links`, `docs:check` (stale diagrams, local only because CI has no PlantUML) and `docs:quickstart` (runs the README Quickstart for real).
+Server tasks: `mise run server:check` runs fmt, clippy, tests, coverage and cargo-deny in sequence and is what CI runs; the individual tasks are `server:fmt|lint|test|coverage|audit|build`. The aggregate `build`, `lint`, `test` and `check` tasks also need `ios/`, so use the `server:*` ones until the app exists. Documentation tasks: `docs:diagrams` (render the PlantUML sources), `docs:links`, `docs:check` (stale diagrams, local only because CI has no PlantUML) and `docs:quickstart` (runs `scripts/quickstart.sh`, a hand-kept mirror of the README Quickstart).
 
 ## Security and privacy (top priority)
 
@@ -58,7 +58,7 @@ If a requested change would conflict with any of these rules, stop and flag it t
 - All commit messages follow Conventional Commits 1.0.0: `type(scope)!: description` with a lowercase type, no trailing period, a blank line after the header, and a header of at most 72 characters. Use the default type set (feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert).
 - Everything written in this repository must be in English: code, comments, identifiers, commit messages, documentation, and this file. This applies even when the user converses in French.
 
-- Documentation lives in the root `README.md` (what it does, install, Quickstart) and `docs/*.md`. Diagrams are PlantUML sources in `docs/diagrams/` rendered to `docs/img/*.svg` (committed) with `mise run docs:diagrams`; each diagram is embedded on one page only. Documentation must describe what the code actually does: `server/crates/burrow-server/tests/docs.rs` fails when a configuration key or a CLI usage line is missing from the docs, and `docs:quickstart` runs the README commands for real. Update the docs in the same change as the behavior.
+- Documentation lives in the root `README.md` (what it does, install, Quickstart) and `docs/*.md`. Diagrams are PlantUML sources in `docs/diagrams/` rendered to `docs/img/*.svg` (committed) with `mise run docs:diagrams`; each diagram is embedded on one page only. Documentation must describe what the code actually does: `server/crates/burrow-server/tests/docs.rs` fails when a configuration key or a CLI usage line is missing from the docs, and `docs:quickstart` runs `scripts/quickstart.sh` for real, which is a hand-kept mirror of the README Quickstart: change both together. Update the docs in the same change as the behavior.
 
 ## Server architecture in brief
 
