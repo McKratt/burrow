@@ -2,6 +2,7 @@
 "aqua:taiki-e/cargo-llvm-cov" = "latest"
 cargo-deny = "latest"
 cmake = "latest"
+node = "latest"
 rust = { version = "latest", components = ["rustfmt", "clippy", "llvm-tools"] }
 swift = "latest"
 swiftformat = "latest"
@@ -81,6 +82,31 @@ description = "Run the README Quickstart for real against the debug server binar
 depends = ["server:build"]
 env = { BURROW_BIN = "server/target/debug/burrow-server" }
 run = "scripts/quickstart.sh"
+
+# ----- admin UI (Playwright end-to-end tests, need node and the Playwright Chromium)
+
+[tasks."admin:e2e"]
+description = "Build the server and admin binaries and run the admin UI end-to-end tests"
+dir = "server/crates/burrow-admin/e2e"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+(cd ../../.. && cargo build --locked -p burrow-server -p burrow-admin)
+npm ci
+npx playwright test "$@"
+"""
+
+[tasks."admin:docs"]
+description = "Run the admin UI end-to-end tests and write the documentation screenshots to docs/img/admin"
+dir = "server/crates/burrow-admin/e2e"
+env = { SCREENSHOTS = "1" }
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+(cd ../../.. && cargo build --locked -p burrow-server -p burrow-admin)
+npm ci
+npx playwright test "$@"
+"""
 
 # ------------------------------------------------------------------- app (Swift)
 

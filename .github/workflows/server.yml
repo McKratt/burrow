@@ -27,6 +27,7 @@ jobs:
   server:
     name: server checks
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       # mise.toml also lists the iOS tooling, which does not exist on Linux.
       # Ignore it here so `mise install` only installs what the server needs.
@@ -53,6 +54,29 @@ jobs:
       - name: Run the documentation quickstart
         # Needs openssl and python3, both present on ubuntu-latest.
         run: mise run docs:quickstart
+
+      # The admin UI end-to-end tests. Node comes from mise.toml (node is not in
+      # MISE_DISABLE_TOOLS above). `npx --yes` is never used: it would install an
+      # unpinned package on the fly, so every package comes from package-lock.json.
+      - name: Install the admin UI test dependencies
+        working-directory: server/crates/burrow-admin/e2e
+        # Installs exactly what package-lock.json lists and fails if it is out of date.
+        run: npm ci
+
+      - name: Audit the admin UI test dependencies
+        working-directory: server/crates/burrow-admin/e2e
+        # Fails the build on a known high or critical vulnerability.
+        run: npm audit --audit-level=high
+
+      - name: Install the Playwright browser
+        working-directory: server/crates/burrow-admin/e2e
+        # Uses the locally installed @playwright/test, not a download by npx.
+        # --with-deps installs the system libraries Chromium needs (it uses sudo).
+        run: npx playwright install --with-deps chromium
+
+      - name: Run the admin UI end-to-end tests
+        # Builds burrow-server and burrow-admin, then drives the real admin UI in Chromium.
+        run: mise run admin:e2e
 
       - name: SonarCloud scan
         # Secrets are not available to pull requests from forks, so the scan is

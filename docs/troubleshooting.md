@@ -171,6 +171,24 @@ The output must be the user's ID from `users list`, with nothing else. The `echo
 | A photo is in a folder called `unknown-date` | The upload did not send `X-Burrow-Taken-At`. Photos without a date go into `unknown-date/` instead of `<YYYY>/<MM>/`. | Send the capture date, or accept the folder. |
 | A photo was sent but is missing from the share | The upload was refused (`400`, `408`, `413`, `503`, `507`), or the connection was cut, or it was revoked during the upload. Only a `201` or `200` means the photo was stored. | Check the status the client got, and the server log. |
 
+## burrow-admin: browser and certificate
+
+The admin UI requires a client certificate in the TLS handshake, before any page. The UI writes no log, so these problems are visible only in the browser, and in the output of the commands. The messages quoted are the ones the code prints.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| The browser shows a connection error such as `ERR_BAD_SSL_CLIENT_AUTH_CERT`, or the connection is reset, and no page appears (not a login page) | No certificate was chosen, the chosen one is not signed by the admin CA (for example a device bundle, or the certificate from an earlier `init`), or the identity is not in the keychain. | Import the current `admin-client.pem` and key (see [admin-ui.md](admin-ui.md#import-the-client-certificate-macos)), and choose **Burrow admin** when the browser asks. The UI shows no login page without a valid certificate. |
+| Chrome keeps offering the old certificate after `init` was run again | The browser keeps its earlier choice. | Restart the browser. |
+| A macOS keychain prompt ("wants to sign using key") appears, and the connection then fails | The prompt appears inside the TLS handshake. The key is non-extractable (`-x`), so macOS asks when it signs. The handshake gives up after 60 seconds. | Answer the prompt within 60 seconds. Whether to choose "Always Allow" is your decision. The project did not test this prompt. |
+| `security find-identity` reports the identity as not trusted (`CSSMERR_TP_NOT_TRUSTED`), and the browser warns about the server certificate | `admin-ca.pem` is not trusted on the admin machine. | Compare its SHA-256 with the `admin CA sha256` line from `init`, then run `security add-trusted-cert -p ssl -k ~/Library/Keychains/login.keychain-db admin-ca.pem` (see [admin-ui.md](admin-ui.md#trust-the-admin-ca-recommended)). |
+| `security import admin-client.key` fails with `Unknown format in import` | The key is not the SEC1 `EC PRIVATE KEY` that `init` writes. It was converted to PKCS#8, for example by another tool. | Use the `admin-client.key` that `init` wrote, or run `init` again (a renewal) to make a new key. |
+| `init` fails with `already exists` and changes nothing | A fresh install found one of the files it would create. | Run `init` on an empty state directory, or renew: stop `serve`, delete `admin-ca.pem`, `admin-cert.pem` and `admin-key.pem`, and run `init` again. The password is kept. |
+| `init` refuses a renewal, or reports `is not a regular file; refusing to replace it` or `is not a directory`, and changes nothing | Only some of the three CA and server files are missing, or `client/admin-client.pem` or `client/admin-client.key` is a symlink or a directory. | Restore the missing files or remove the odd entry by hand, then run `init` again. `init` never follows a link. |
+| `serve` fails with ``... is missing; run `burrow-admin init` first`` | `init` was not run for this state directory, or one of `admin-ca.pem`, `admin-cert.pem`, `admin-key.pem` or `admin-auth.json` is missing (for example after an interrupted renewal). | Run `init` for this state directory. |
+| The browser refuses the connection after one year | The CA and both certificates are 365 days old. | Renew: stop `serve`, delete `admin-ca.pem`, `admin-cert.pem` and `admin-key.pem`, run `init` again, and copy the new client files to the admin machine. |
+| The sync server answers `received fatal alert: UnknownCA` to the admin certificate | Expected. The sync server trusts only the device CA, and the admin certificate is signed by the admin CA. The admin certificate cannot open the sync API. | Nothing to fix. Enroll a device for sync use (see [enrollment.md](enrollment.md)). |
+| The login page answers HTTP 429 | Five wrong logins in a row locked the login for five minutes. | Wait five minutes. Restarting the UI also clears the lockout. |
+
 ## Where to look next
 
 - [operations.md](operations.md) for the procedures named above.

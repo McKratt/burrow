@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/burrow-pki", "crates/burrow-server"]
+members = ["crates/burrow-pki", "crates/burrow-server", "crates/burrow-admin"]
 
 [workspace.package]
 version = "0.1.0"

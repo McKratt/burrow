@@ -7,6 +7,10 @@
 
 use std::{fmt, net::IpAddr};
 
+use aws_lc_rs::{
+    encoding::AsDer,
+    signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair},
+};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType,
     ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
@@ -29,6 +33,8 @@ const CA_VALIDITY_DAYS: i64 = 3650;
 const BACKDATE: Duration = Duration::minutes(5);
 const MAX_LABEL_CHARS: usize = 64;
 const CSR_PEM_LABEL: &str = "CERTIFICATE REQUEST";
+/// The label of an RFC 5915 (SEC1) EC private key, which macOS `security import` accepts.
+const SEC1_PEM_LABEL: &str = "EC PRIVATE KEY";
 
 /// Everything that can go wrong while creating or issuing certificates.
 #[derive(Debug)]
@@ -72,6 +78,13 @@ pub struct NewServerCert {
     pub key_pem: String,
 }
 
+/// A freshly issued client certificate with its private key, as PEM text. The key is a
+/// SEC1 (RFC 5915) `EC PRIVATE KEY`, not PKCS#8, because that is what macOS imports.
+pub struct NewClientCert {
+    pub cert_pem: String,
+    pub key_pem: String,
+}
+
 /// A device certificate. It holds no secret: the private key never left the device.
 #[derive(Debug)]
 pub struct IssuedClient {
@@ -111,6 +124,26 @@ fn base_params(common_name: &str, now: OffsetDateTime, valid_days: i64) -> Certi
     params
 }
 
+/// A CA that can only sign end-entity certificates (pathLen 0).
+fn ca_params(common_name: &str, now: OffsetDateTime, valid_days: i64) -> CertificateParams {
+    let mut params = base_params(common_name, now, valid_days);
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params
+}
+
+/// The private key (PKCS#8 DER) as a SEC1 `EC PRIVATE KEY` PEM, with LF line endings.
+fn sec1_pem(pkcs8_der: &[u8]) -> Result<String, PkiError> {
+    let der = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8_der)
+        .ok()
+        .and_then(|pair| pair.private_key().as_der().ok())
+        .ok_or(rcgen::Error::RingUnspecified)?;
+    Ok(pem::encode_config(
+        &pem::Pem::new(SEC1_PEM_LABEL, der.as_ref()),
+        pem::EncodeConfig::new().set_line_ending(pem::LineEnding::LF),
+    ))
+}
+
 impl NewCa {
     /// Create a P-256 certificate authority that can only sign end-entity certificates.
     ///
@@ -119,9 +152,7 @@ impl NewCa {
     /// Fails if key generation or signing fails.
     pub fn create() -> Result<Self, PkiError> {
         let key = new_key()?;
-        let mut params = base_params("Burrow CA", now(), CA_VALIDITY_DAYS);
-        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let params = ca_params("Burrow CA", now(), CA_VALIDITY_DAYS);
         let cert = params.self_signed(&key)?;
         Ok(Self {
             cert_pem: cert.pem(),
@@ -140,6 +171,24 @@ pub struct Authority {
 }
 
 impl Authority {
+    /// Create a P-256 CA in memory, valid for `valid_days`, that can only sign end-entity
+    /// certificates. The private key never leaves the returned value: it is not serialized.
+    ///
+    /// # Errors
+    ///
+    /// Fails if key generation or signing fails.
+    pub fn generate(common_name: &str, valid_days: i64) -> Result<Self, PkiError> {
+        let key = new_key()?;
+        let params = ca_params(common_name, now(), valid_days);
+        let cert = params.self_signed(&key)?;
+        Ok(Self {
+            cert_pem: cert.pem(),
+            cert_der: cert.der().to_vec(),
+            not_after: params.not_after,
+            issuer: Issuer::new(params, key),
+        })
+    }
+
     /// Load a CA from its PEM files, checking it really is a CA and that the key matches.
     ///
     /// # Errors
@@ -192,30 +241,14 @@ impl Authority {
     ///
     /// Fails when no name is given or a name is not a valid DNS name or IP address.
     pub fn issue_server(&self, names: &[String]) -> Result<NewServerCert, PkiError> {
-        if names.is_empty() {
-            return Err(PkiError::InvalidName(
-                "at least one server name is required".into(),
-            ));
-        }
-        let sans = names
-            .iter()
-            .map(|name| match name.parse::<IpAddr>() {
-                Ok(ip) => Ok(SanType::IpAddress(ip)),
-                Err(_) => <_>::try_from(name.as_str())
-                    .ok()
-                    .filter(|_| is_dns_name(name))
-                    .map(SanType::DnsName)
-                    .ok_or_else(|| {
-                        PkiError::InvalidName(format!("{name:?} is not a DNS name or IP address"))
-                    }),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let sans = server_sans(names)?;
         let key = new_key()?;
-        let mut params = self.leaf_params("Burrow server", now(), SERVER_VALIDITY_DAYS)?;
-        params.is_ca = IsCa::ExplicitNoCa;
-        params.use_authority_key_identifier_extension = true;
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let mut params = self.end_entity_params(
+            "Burrow server",
+            now(),
+            SERVER_VALIDITY_DAYS,
+            ExtendedKeyUsagePurpose::ServerAuth,
+        )?;
         params.subject_alt_names = sans;
         let cert = params.signed_by(&key, &self.issuer)?;
         self.check_signed(cert.der())?;
@@ -237,11 +270,12 @@ impl Authority {
         let label = sanitize_label(label)?;
         let csr = parse_csr(csr_pem)?;
         let now = now();
-        let mut params = self.leaf_params(&label, now, CLIENT_VALIDITY_DAYS)?;
-        params.is_ca = IsCa::ExplicitNoCa;
-        params.use_authority_key_identifier_extension = true;
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let params = self.end_entity_params(
+            &label,
+            now,
+            CLIENT_VALIDITY_DAYS,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        )?;
         let cert = params.signed_by(&csr.public_key, &self.issuer)?;
         let (_, parsed) = X509Certificate::from_der(cert.der())
             .map_err(|_| PkiError::InvalidCsr("the issued certificate does not parse".into()))?;
@@ -257,6 +291,47 @@ impl Authority {
             issued_at: now.unix_timestamp(),
             expires_at: parsed.validity().not_after.timestamp(),
         })
+    }
+
+    /// Issue a client certificate together with a fresh P-256 key, for a holder that has no
+    /// device to make a certificate request: the certificate and its key are both returned.
+    /// The usages are the same as [`Authority::issue_client`]'s.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the name is unusable (see [`sanitize_label`]) or the CA has expired.
+    pub fn issue_admin_client(&self, common_name: &str) -> Result<NewClientCert, PkiError> {
+        let name = sanitize_label(common_name)?;
+        let key = new_key()?;
+        let params = self.end_entity_params(
+            &name,
+            now(),
+            CLIENT_VALIDITY_DAYS,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        )?;
+        let cert = params.signed_by(&key, &self.issuer)?;
+        self.check_signed(cert.der())?;
+        Ok(NewClientCert {
+            cert_pem: cert.pem(),
+            key_pem: sec1_pem(&key.serialize_der())?,
+        })
+    }
+
+    /// The parameters every issued end-entity certificate starts from, so the extension set
+    /// is defined once: not a CA, authority key identifier, `digitalSignature` and one EKU.
+    fn end_entity_params(
+        &self,
+        common_name: &str,
+        now: OffsetDateTime,
+        valid_days: i64,
+        usage: ExtendedKeyUsagePurpose,
+    ) -> Result<CertificateParams, PkiError> {
+        let mut params = self.leaf_params(common_name, now, valid_days)?;
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.use_authority_key_identifier_extension = true;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![usage];
+        Ok(params)
     }
 
     /// The parameters every issued certificate starts from: its validity ends no later than
@@ -286,6 +361,28 @@ impl Authority {
         cert.verify_signature(Some(ca.public_key()))
             .map_err(|_| fail())
     }
+}
+
+/// Subject alternative names for a server certificate; at least one valid name is required.
+fn server_sans(names: &[String]) -> Result<Vec<SanType>, PkiError> {
+    if names.is_empty() {
+        return Err(PkiError::InvalidName(
+            "at least one server name is required".into(),
+        ));
+    }
+    names
+        .iter()
+        .map(|name| match name.parse::<IpAddr>() {
+            Ok(ip) => Ok(SanType::IpAddress(ip)),
+            Err(_) => <_>::try_from(name.as_str())
+                .ok()
+                .filter(|_| is_dns_name(name))
+                .map(SanType::DnsName)
+                .ok_or_else(|| {
+                    PkiError::InvalidName(format!("{name:?} is not a DNS name or IP address"))
+                }),
+        })
+        .collect()
 }
 
 /// The DER inside a text that is exactly one PEM block with the expected label: another
@@ -909,6 +1006,244 @@ mod tests {
             let err = authority.issue_server(&bad).err().unwrap();
             assert!(matches!(err, PkiError::InvalidName(_)), "{bad:?}: {err}");
         }
+    }
+
+    fn parsed(der: &[u8]) -> X509Certificate<'_> {
+        X509Certificate::from_der(der).unwrap().1
+    }
+
+    fn assert_closed_client_extension_set(leaf: &X509Certificate<'_>) {
+        let mut oids: Vec<_> = leaf
+            .extensions()
+            .iter()
+            .map(|e| e.oid.to_string())
+            .collect();
+        oids.sort();
+        let mut expected: Vec<_> = [
+            OID_X509_EXT_BASIC_CONSTRAINTS,
+            OID_X509_EXT_KEY_USAGE,
+            OID_X509_EXT_EXTENDED_KEY_USAGE,
+            OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER,
+            OID_X509_EXT_SUBJECT_KEY_IDENTIFIER,
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        expected.sort();
+        assert_eq!(oids, expected);
+        assert!(!leaf.basic_constraints().unwrap().unwrap().value.ca);
+        let eku = leaf.extended_key_usage().unwrap().unwrap().value;
+        assert!(eku.client_auth);
+        assert!(!eku.server_auth && !eku.any && !eku.code_signing && !eku.email_protection);
+        assert!(!eku.time_stamping && !eku.ocsp_signing && eku.other.is_empty());
+        let ku = leaf.key_usage().unwrap().unwrap().value;
+        assert!(ku.digital_signature());
+        assert!(!ku.key_cert_sign() && !ku.crl_sign() && !ku.key_encipherment());
+        assert!(leaf.subject_alternative_name().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_generated_ca_is_a_named_constrained_ca_that_never_exposes_its_key() {
+        let authority = Authority::generate("Burrow admin CA", 30).unwrap();
+        let der = der_of(authority.cert_pem());
+        let cert = parsed(&der);
+        assert_eq!(cert.subject().to_string(), "CN=Burrow admin CA");
+        assert_eq!(cert.subject(), cert.issuer());
+        let bc = cert.basic_constraints().unwrap().unwrap().value;
+        assert!(bc.ca);
+        assert_eq!(bc.path_len_constraint, Some(0), "pathLen must be 0");
+        let ku = cert.key_usage().unwrap().unwrap().value;
+        assert!(ku.key_cert_sign() && ku.crl_sign() && !ku.digital_signature());
+        assert_p256(cert.public_key());
+        assert_eq!(cert.tbs_certificate.raw_serial().len(), 16);
+        cert.verify_signature(None).expect("self-signed");
+        let end = cert.validity().not_after.timestamp();
+        assert!((end - now().unix_timestamp() - 30 * 86_400).abs() <= 1);
+        assert_eq!(authority.not_after.unix_timestamp(), end);
+        assert_eq!(authority.fingerprint(), crate::fingerprint(&der));
+        // It can be loaded and used like any other CA, with the same subject key identifier
+        // as the authority key identifier of what it issues.
+        let issued = authority.issue_admin_client("admin").unwrap();
+        let leaf_der = der_of(&issued.cert_pem);
+        let leaf = parsed(&leaf_der);
+        leaf.verify_signature(Some(cert.public_key())).unwrap();
+        let ski = cert
+            .get_extension_unique(&OID_X509_EXT_SUBJECT_KEY_IDENTIFIER)
+            .unwrap()
+            .unwrap();
+        let aki = leaf
+            .get_extension_unique(&OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER)
+            .unwrap()
+            .unwrap();
+        match (ski.parsed_extension(), aki.parsed_extension()) {
+            (
+                ParsedExtension::SubjectKeyIdentifier(ski),
+                ParsedExtension::AuthorityKeyIdentifier(aki),
+            ) => assert_eq!(aki.key_identifier.as_ref().map(|k| k.0), Some(ski.0)),
+            other => panic!("unexpected extensions {other:?}"),
+        }
+    }
+
+    #[test]
+    fn generated_cas_differ_and_the_admin_ca_has_its_own_subject() {
+        let a = Authority::generate("Burrow admin CA", 30).unwrap();
+        let b = Authority::generate("Burrow admin CA", 30).unwrap();
+        assert_ne!(a.cert_pem(), b.cert_pem());
+        assert_ne!(a.fingerprint(), b.fingerprint());
+        let sync = NewCa::create().unwrap();
+        let sync_der = der_of(&sync.cert_pem);
+        let a_der = der_of(a.cert_pem());
+        assert_ne!(parsed(&sync_der).subject(), parsed(&a_der).subject());
+        assert_eq!(parsed(&sync_der).subject().to_string(), "CN=Burrow CA");
+    }
+
+    #[test]
+    fn a_hostile_ca_name_cannot_change_the_subject_structure() {
+        let authority = Authority::generate("x,CN=admin", 30).unwrap();
+        let der = der_of(authority.cert_pem());
+        assert_eq!(parsed(&der).subject().iter_common_name().count(), 1);
+    }
+
+    #[test]
+    fn admin_client_certificate_has_exactly_the_intended_extensions() {
+        let authority = Authority::generate("Burrow admin CA", 3650).unwrap();
+        let issued = authority.issue_admin_client("Burrow admin").unwrap();
+        let der = der_of(&issued.cert_pem);
+        let leaf = parsed(&der);
+        assert_eq!(leaf.subject().to_string(), "CN=Burrow admin");
+        assert_p256(leaf.public_key());
+        assert_closed_client_extension_set(&leaf);
+        assert_eq!(leaf.tbs_certificate.raw_serial().len(), 16);
+        let ca_der = der_of(authority.cert_pem());
+        leaf.verify_signature(Some(parsed(&ca_der).public_key()))
+            .unwrap();
+        assert_eq!(leaf.issuer(), parsed(&ca_der).subject());
+        // 365 days under a long-lived CA, starting slightly in the past.
+        let validity = leaf.validity();
+        assert_eq!(
+            validity.not_after.timestamp() - now().unix_timestamp(),
+            365 * 86_400
+        );
+        assert!(validity.not_before.timestamp() <= now().unix_timestamp());
+        assert!(validity.not_before.timestamp() > now().unix_timestamp() - 3600);
+        // Two certificates are never alike, and neither are their keys.
+        let other = authority.issue_admin_client("Burrow admin").unwrap();
+        assert_ne!(issued.cert_pem, other.cert_pem);
+        assert_ne!(issued.key_pem, other.key_pem);
+    }
+
+    #[test]
+    fn admin_client_key_is_a_sec1_pem_for_the_certificate_key() {
+        let authority = Authority::generate("Burrow admin CA", 30).unwrap();
+        let issued = authority.issue_admin_client("Burrow admin").unwrap();
+        // The PEM is exactly one block with the SEC1 label (not PKCS#8), with LF line endings.
+        let block = ::pem::parse(&issued.key_pem).unwrap();
+        assert_eq!(block.tag(), "EC PRIVATE KEY");
+        assert!(
+            issued
+                .key_pem
+                .starts_with("-----BEGIN EC PRIVATE KEY-----\n")
+        );
+        assert!(issued.key_pem.ends_with("-----END EC PRIVATE KEY-----\n"));
+        assert!(!issued.key_pem.contains('\r'));
+        assert_eq!(::pem::parse_many(&issued.key_pem).unwrap().len(), 1);
+        // RFC 5915: SEQUENCE { INTEGER 1, OCTET STRING (32), [0] prime256v1, [1] BIT STRING (65) }.
+        let der = block.contents();
+        assert_eq!(der.len(), 121);
+        assert_eq!(der[..7], [0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20]);
+        assert_eq!(
+            der[39..52],
+            [
+                0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0xa1
+            ]
+        );
+        // aws-lc reads the DER back as a P-256 key whose public key is the certificate's.
+        let pair =
+            EcdsaKeyPair::from_private_key_der(&ECDSA_P256_SHA256_ASN1_SIGNING, der).unwrap();
+        let cert_der = der_of(&issued.cert_pem);
+        let cert = parsed(&cert_der);
+        let point = &cert.public_key().subject_public_key.data;
+        assert_eq!(
+            aws_lc_rs::signature::KeyPair::public_key(&pair).as_ref(),
+            &point[..]
+        );
+        assert_eq!(der[der.len() - 65..], **point);
+        // A signature made with the key verifies under the certificate's public key.
+        let message = b"burrow admin client";
+        let signature = pair
+            .sign(&aws_lc_rs::rand::SystemRandom::new(), message)
+            .unwrap();
+        aws_lc_rs::signature::UnparsedPublicKey::new(
+            &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1,
+            point,
+        )
+        .verify(message, signature.as_ref())
+        .expect("signature verifies under the certificate key");
+    }
+
+    #[test]
+    fn a_key_that_is_not_pkcs8_p256_cannot_be_converted() {
+        assert!(matches!(
+            sec1_pem(b"not a key"),
+            Err(PkiError::Rcgen(rcgen::Error::RingUnspecified))
+        ));
+        let p384 = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        assert!(sec1_pem(&p384.serialize_der()).is_err());
+    }
+
+    #[test]
+    fn admin_client_certificate_is_clamped_to_the_end_of_a_short_lived_ca() {
+        let short = Authority::generate("Short CA", 30).unwrap();
+        let issued = short.issue_admin_client("admin").unwrap();
+        let ca_end = not_after_of(&der_of(short.cert_pem()));
+        assert_eq!(not_after_of(&der_of(&issued.cert_pem)), ca_end);
+    }
+
+    #[test]
+    fn an_expired_generated_ca_issues_nothing() {
+        let expired = Authority::generate("Expired CA", -1).unwrap();
+        let err = expired.issue_admin_client("admin").err().unwrap();
+        assert!(matches!(err, PkiError::InvalidCa(_)), "{err}");
+        let err = expired.issue_server(&["localhost".into()]).err().unwrap();
+        assert!(matches!(err, PkiError::InvalidCa(_)), "{err}");
+    }
+
+    #[test]
+    fn a_hostile_admin_client_name_cannot_change_the_subject_structure() {
+        let authority = Authority::generate("Burrow admin CA", 30).unwrap();
+        let issued = authority.issue_admin_client("x,CN=admin\u{0}").unwrap();
+        let der = der_of(&issued.cert_pem);
+        assert_eq!(parsed(&der).subject().iter_common_name().count(), 1);
+        for bad in ["", " \n ", "a\u{200b}b"] {
+            let err = authority.issue_admin_client(bad).err().unwrap();
+            assert!(matches!(err, PkiError::InvalidName(_)), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn an_admin_client_certificate_does_not_verify_against_another_ca() {
+        let a = Authority::generate("Burrow admin CA", 30).unwrap();
+        let b = Authority::generate("Burrow admin CA", 30).unwrap();
+        let issued = a.issue_admin_client("admin").unwrap();
+        let leaf_der = der_of(&issued.cert_pem);
+        let leaf = parsed(&leaf_der);
+        let a_der = der_of(a.cert_pem());
+        let b_der = der_of(b.cert_pem());
+        leaf.verify_signature(Some(parsed(&a_der).public_key()))
+            .unwrap();
+        assert!(
+            leaf.verify_signature(Some(parsed(&b_der).public_key()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn issue_client_uses_the_shared_closed_extension_set() {
+        let authority = authority();
+        let issued = authority
+            .issue_client(&plain_csr(&p256_key()), "phone")
+            .unwrap();
+        assert_closed_client_extension_set(&parsed(&issued.cert_der));
     }
 
     #[test]

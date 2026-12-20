@@ -412,7 +412,7 @@ async fn serve(path: &Path) -> Result<(), BoxError> {
 }
 
 /// Completes on Ctrl-C or SIGTERM.
-async fn shutdown_signal() {
+pub async fn shutdown_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate()).expect("install the SIGTERM handler");
     tokio::select! {

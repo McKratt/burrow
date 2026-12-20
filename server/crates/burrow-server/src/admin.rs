@@ -15,7 +15,9 @@ use std::{
 
 use rustix::fs::{CWD, Mode, OFlags, openat};
 
-use burrow_pki::{Authority, NewCa, csr_key_fingerprint, fingerprint, sanitize_label};
+use burrow_pki::{
+    Authority, IssuedClient, NewCa, csr_key_fingerprint, fingerprint, sanitize_label,
+};
 
 use crate::{
     BoxError,
@@ -51,7 +53,7 @@ fn registry(config: &Config) -> Result<Registry, BoxError> {
 // ------------------------------------------------------------------ files
 
 /// Create a new file with exactly `mode` (the umask cannot widen or narrow it). Never overwrites.
-fn write_new(path: &Path, content: &str, mode: u32) -> Result<(), BoxError> {
+pub fn write_new(path: &Path, content: &str, mode: u32) -> Result<(), BoxError> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -80,7 +82,7 @@ fn write_new(path: &Path, content: &str, mode: u32) -> Result<(), BoxError> {
 
 /// A directory for secrets: created private (0700) when missing; one that exists must not be
 /// writable by group or others, since anyone who can write there could swap the files in it.
-fn ensure_dir(dir: &Path) -> Result<(), BoxError> {
+pub fn ensure_dir(dir: &Path) -> Result<(), BoxError> {
     if dir.exists() {
         if !dir.is_dir() {
             return Err(format!("{} is not a directory", dir.display()).into());
@@ -95,7 +97,7 @@ fn ensure_dir(dir: &Path) -> Result<(), BoxError> {
 }
 
 /// Refuse to start writing when any of the files is already there.
-fn require_absent(paths: &[&Path]) -> Result<(), BoxError> {
+pub fn require_absent(paths: &[&Path]) -> Result<(), BoxError> {
     match paths.iter().find(|path| fs::symlink_metadata(path).is_ok()) {
         Some(path) => Err(format!(
             "{} already exists; refusing to overwrite it",
@@ -412,13 +414,31 @@ impl Enrollment {
         user: &str,
         label: &str,
     ) -> Result<Self, BoxError> {
+        Self::prepare_pem(config, ca_dir, &read_csr(csr_file)?, user, label)
+    }
+
+    /// Like [`Enrollment::prepare`], for a request already in memory (no file involved).
+    ///
+    /// # Errors
+    ///
+    /// The same as `prepare`, and a request above the size limit.
+    pub fn prepare_pem(
+        config: &Config,
+        ca_dir: &Path,
+        csr_pem: &str,
+        user: &str,
+        label: &str,
+    ) -> Result<Self, BoxError> {
+        if csr_pem.len() as u64 > MAX_CSR_BYTES {
+            return Err("the certificate request is too large".into());
+        }
+        let csr_pem = csr_pem.to_owned();
         let registry = registry(config)?;
         let user = find_user(&registry, user)?;
         if user.disabled_at.is_some() {
             return Err("that user is disabled".into());
         }
         let label = sanitize_label(label)?;
-        let csr_pem = read_csr(csr_file)?;
         let key_fingerprint = csr_key_fingerprint(&csr_pem)?;
         let authority = load_authority(ca_dir)?;
         if fingerprint(&load_ca_cert(&config.ca_cert)?) != authority.fingerprint() {
@@ -452,20 +472,40 @@ impl Enrollment {
     ///
     /// Fails when the bundle already exists or cannot be written, or the registry rejects the device.
     pub fn sign(&self, out: &Path) -> Result<Enrolled, BoxError> {
+        let (bundle, issued) = self.issue()?;
+        write_new(out, &bundle, BUNDLE_MODE)?;
+        self.insert(&issued).inspect_err(|_| {
+            let _ = fs::remove_file(out);
+        })
+    }
+
+    /// Issue the certificate and register the device; the bundle (leaf then CA, no secret) is
+    /// returned as text for the caller to hand over.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the CA cannot sign the request or the registry rejects the device.
+    pub fn sign_bundle(&self) -> Result<(String, Enrolled), BoxError> {
+        let (bundle, issued) = self.issue()?;
+        let enrolled = self.insert(&issued)?;
+        Ok((bundle, enrolled))
+    }
+
+    fn issue(&self) -> Result<(String, IssuedClient), BoxError> {
         let issued = self.authority.issue_client(&self.csr_pem, &self.label)?;
         let bundle = format!("{}{}", issued.cert_pem, self.authority.cert_pem());
-        write_new(out, &bundle, BUNDLE_MODE)?;
+        Ok((bundle, issued))
+    }
+
+    fn insert(&self, issued: &IssuedClient) -> Result<Enrolled, BoxError> {
         let device_fingerprint = fingerprint(&issued.cert_der);
-        if let Err(err) = self.registry.insert_device(
+        self.registry.insert_device(
             &device_fingerprint,
             self.user.id,
             &self.label,
             issued.issued_at,
             issued.expires_at,
-        ) {
-            let _ = fs::remove_file(out);
-            return Err(err.into());
-        }
+        )?;
         Ok(Enrolled {
             device_fingerprint,
             expires_at: issued.expires_at,
