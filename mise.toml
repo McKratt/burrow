@@ -54,11 +54,10 @@ dir = "server"
 run = "cargo deny check"
 
 [tasks."server:check"]
-description = "Run every server check in sequence (fmt, lint, test, coverage, audit); aggregate tasks lint, test and check also need ios/, so this one is server-only"
+description = "Run every server check in sequence (fmt, lint, coverage which also runs every test, audit); aggregate tasks lint, test and check also need ios/, so this one is server-only"
 run = [
   { task = "server:fmt" },
   { task = "server:lint" },
-  { task = "server:test" },
   { task = "server:coverage" },
   { task = "server:audit" },
 ]
