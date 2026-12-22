@@ -151,6 +151,10 @@ run = "sonar analyze secrets"
 description = "Show the SonarQube quality gate status of the linked project"
 run = "sonar quality-gate"
 
+[tasks."deps:check"]
+description = "Check that Dependabot watches every technology of the repository (and test that check)"
+run = ["scripts/dependabot-check.test.sh", "scripts/dependabot-check.sh"]
+
 # ------------------------------------------------------------------- aggregates
 
 [tasks.build]

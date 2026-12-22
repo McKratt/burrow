@@ -48,6 +48,9 @@ jobs:
       - name: Run server checks
         run: mise run server:check
 
+      - name: Check that Dependabot watches every technology
+        run: mise run deps:check
+
       - name: Check the documentation links
         run: mise run docs:links
 
