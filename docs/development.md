@@ -55,7 +55,7 @@ For the server, you need:
 | `cargo-deny` | Dependency audit for `server:audit`. |
 | `cmake` | Listed in `mise.toml` without a comment. The reason was not verified here. |
 
-For the documentation diagrams you need PlantUML. `mise.toml` installs the native PlantUML binary (version 1.2026.10) for macOS on arm64 and Linux on x86-64, so Java is not needed. The command it puts on the path is `plantuml`, which the `docs:*` tasks use. `mise.toml` also adds `~/.cache/mk-plantuml/target/release` to the path, where an optional `plantroute` tool (arrow re-routing for PlantUML diagrams) can be built from the mk-plantuml plugin; nothing in the documentation checks needs it.
+For the documentation diagrams you need PlantUML. `mise.toml` installs the native PlantUML binary (version 1.2026.10) for macOS on arm64 and Linux on x86-64, so Java is not needed. The command it puts on the path is `plantuml`, which the `docs:*` tasks use. `docs:diagrams` and `docs:check` also need `plantroute` (arrow re-routing, from the mk-plantuml plugin), which mise does not install: put it on the path yourself, for instance in `~/.cargo/bin`.
 
 The iOS tools (`swift`, `swiftlint`, `swiftformat`, `xcbeautify`) are for the app and are not needed for the server.
 
@@ -95,9 +95,9 @@ The tasks below exist in `mise.toml` at the time of writing.
 
 | Task | What it runs | Notes |
 |---|---|---|
-| `docs:diagrams` | `plantuml -tsvg -o ../img docs/diagrams/*.puml` | Renders every diagram to `docs/img/*.svg`. Needs PlantUML. Commit the SVG files with the sources. |
+| `docs:diagrams` | `scripts/docs-render.sh docs/img` | Renders every diagram to `docs/img/*.svg`. Needs PlantUML and plantroute. Commit the SVG files with the sources. |
 | `docs:links` | `scripts/docs-links.sh` | Every Markdown link between pages and every image link resolves, every `docs/img/*.svg` is used by a page, and every `docs/diagrams/*.puml` has its SVG. It does not need PlantUML, so CI runs it. Anchors (`#section`) are not checked. |
-| `docs:check` | `scripts/docs-check.sh` | Runs `docs:links`, checks the PlantUML syntax of every source, re-renders into a temporary folder and compares each SVG byte for byte with `docs/img`. Fails and lists the stale diagrams. Needs PlantUML, so CI does not run it. |
+| `docs:check` | `scripts/docs-check.sh` | Runs `docs:links`, checks the PlantUML syntax of every source, re-renders into a temporary folder and compares each SVG byte for byte with `docs/img`. Fails and lists the stale diagrams. Needs PlantUML and plantroute, so CI does not run it. |
 | `docs:quickstart` | `scripts/quickstart.sh` with `BURROW_BIN=server/target/debug/burrow-server`, after `server:build` | Runs `scripts/quickstart.sh`, which mirrors the README Quickstart, in a temporary directory. It needs `openssl`, `curl` and `python3`. CI runs it. The script is a hand-kept copy of the README commands, not generated from them: any change to the README Quickstart must be mirrored in `scripts/quickstart.sh` by hand, and the other way round, or the task stops testing what the README tells readers to type. The two differ on purpose in a few places: the script uses a temporary directory and a free port instead of `$HOME/burrow-demo` and port 8443, waits for the server to answer instead of sleeping one second, merges some README steps (so it has fewer numbered steps) and checks every result instead of printing it. |
 
 `mise tasks` is the source of truth for this list. The server tests in `server/crates/burrow-server/tests/docs.rs` (run by `server:test`) also fail when a configuration key is missing from [configuration.md](configuration.md) or the usage line of a command is missing from [cli.md](cli.md).
@@ -235,13 +235,13 @@ These rules take precedence over features, convenience and speed. If a change wo
 
 ## Regenerating the diagrams
 
-The diagram sources are in `docs/diagrams/*.puml`. Their rendered SVG files are in `docs/img/*.svg`, and the pages embed the SVG files. PlantUML, installed by mise, renders the sources:
+The diagram sources are in `docs/diagrams/*.puml`. Their rendered SVG files are in `docs/img/*.svg`, and the pages embed the SVG files. PlantUML, installed by mise, renders the sources, then `plantroute` redraws the arrows of `overview`, `deployment` and `storage-model` (it does not handle sequence or activity diagrams; the list is in `scripts/docs-render.sh`):
 
 ```bash
 mise run docs:diagrams   # render every source to docs/img
 mise run docs:check      # links, syntax and "is docs/img up to date?"
 ```
 
-When you change a `.puml` file, render it again and commit the SVG in the same change, so that the pages and the diagrams agree. `docs:check` fails when they differ. The rendering is deterministic with the pinned PlantUML version (two renders of every diagram were byte-identical), which is why a byte comparison is enough. After a PlantUML version bump, render again and commit the result.
+When you change a `.puml` file, render it again and commit the SVG in the same change, so that the pages and the diagrams agree. `docs:check` fails when they differ. The rendering is deterministic with the pinned PlantUML version (two renders of every diagram were byte-identical), which is why a byte comparison is enough. After a PlantUML or plantroute version bump, render again and commit the result.
 
 If a diagram and a page state different facts, the code decides. Fix the diagram or the page in the same change.
