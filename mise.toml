@@ -67,14 +67,14 @@ run = [
 
 [tasks."docs:diagrams"]
 description = "Render every PlantUML diagram (docs/diagrams/*.puml) to docs/img/*.svg"
-run = "plantuml -tsvg -o ../img docs/diagrams/*.puml"
+run = "scripts/docs-render.sh docs/img"
 
 [tasks."docs:links"]
 description = "Check documentation links, diagram images and the .puml/.svg pairing (no PlantUML needed)"
 run = "scripts/docs-links.sh"
 
 [tasks."docs:check"]
-description = "Check documentation links and that docs/img is up to date with docs/diagrams (needs PlantUML)"
+description = "Check documentation links and that docs/img is up to date with docs/diagrams (needs PlantUML and plantroute)"
 run = "scripts/docs-check.sh"
 
 [tasks."docs:quickstart"]
@@ -112,8 +112,6 @@ npx playwright test "$@"
 
 [env]
 IOS_SCHEME = "Burrow"
-# plantroute is built once from the mk-plantuml plugin into this cache directory.
-_.path = ["{{env.HOME}}/.cache/mk-plantuml/target/release"]
 
 [tasks."ios:build"]
 description = "Build the iOS app for a generic device without code signing"

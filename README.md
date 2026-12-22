@@ -244,7 +244,7 @@ For contributors, `mise tasks` is the source of truth for the build tasks. `mise
 
 | Task | What it does |
 |---|---|
-| `mise run docs:diagrams` | Renders the PlantUML sources in `docs/diagrams` to `docs/img` (needs PlantUML, installed by mise). |
+| `mise run docs:diagrams` | Renders the PlantUML sources in `docs/diagrams` to `docs/img` (needs PlantUML, installed by mise, and plantroute). |
 | `mise run docs:links` | Checks the links between pages, the image links, and that every diagram source has its SVG. |
 | `mise run docs:check` | Runs `docs:links`, checks the PlantUML syntax and fails when `docs/img` is stale. |
 | `mise run docs:quickstart` | Builds the debug server and runs the Quickstart above for real. |

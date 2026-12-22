@@ -2,12 +2,14 @@
 # Checks that the documentation diagrams are sound and up to date:
 #   1. scripts/docs-links.sh (links and the .puml/.svg pairing, no PlantUML needed);
 #   2. `plantuml -checkonly` on every docs/diagrams/*.puml (syntax);
-#   3. re-renders every diagram into a temporary directory and compares each SVG
+#   3. re-renders every diagram (scripts/docs-render.sh) into a temporary directory and compares each SVG
 #      byte for byte with the committed docs/img/*.svg.
 # PlantUML 1.2026.10 renders deterministically (two renders of every diagram were identical,
 # the file holds no timestamp or random id), so no normalization is applied. If a future
 # version stops being deterministic, compare after stripping only what differs, and say so here.
-# Needs `plantuml` on PATH: run it through `mise run docs:check`.
+# plantroute 0.1.0 gave identical bytes over two runs too; its search is time-bounded (--effort),
+# so a much slower machine could differ.
+# Needs `plantuml` and `plantroute` on PATH: run it through `mise run docs:check`.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,7 +31,7 @@ plantuml -checkonly "${sources[@]}" || { echo "docs-check: PlantUML found errors
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 echo "docs-check: re-rendering into a temporary directory"
-plantuml -tsvg -o "$tmp" "${sources[@]}" || { echo "docs-check: rendering failed" >&2; exit 1; }
+"$ROOT/scripts/docs-render.sh" "$tmp" || { echo "docs-check: rendering failed" >&2; exit 1; }
 
 stale=()
 for src in "${sources[@]}"; do
