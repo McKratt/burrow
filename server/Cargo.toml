@@ -20,7 +20,7 @@ clap = { version = "4.6", features = ["derive"] }
 http-body-util = "0.1"
 hyper = { version = "1.13", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.22", features = ["server", "server-auto", "server-graceful", "service", "tokio", "http1", "http2"] }
-pem = "3"
+pem = "4"
 percent-encoding = "2.3"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
