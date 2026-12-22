@@ -354,9 +354,9 @@ mod tests {
                 "csrf={csrf}&current_password=wrong&new_password=a%20long%20new%20password&repeat_password=a%20long%20new%20password"
             ),
         ];
-        for body in refused {
-            let response = password_post(&h, &body, &cookie).await;
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        for (case, body) in refused.iter().enumerate() {
+            let response = password_post(&h, body, &cookie).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "case {case}");
             assert!(text(response).await.contains("flash-error"));
         }
         assert!(h.state.credentials.lock().unwrap().must_change());
