@@ -1,5 +1,9 @@
 # Burrow
 
+[![Quality gate](https://sonarcloud.io/api/project_badges/measure?project=McKratt_burrow&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=McKratt_burrow)
+[![Coverage](https://sonarcloud.io/api/project_badges/measure?project=McKratt_burrow&metric=coverage)](https://sonarcloud.io/summary/new_code?id=McKratt_burrow)
+[![Reliability rating](https://sonarcloud.io/api/project_badges/measure?project=McKratt_burrow&metric=reliability_rating)](https://sonarcloud.io/summary/new_code?id=McKratt_burrow)
+
 Burrow synchronizes the photos of your phones to a server you run yourself. Your photos travel only between your own devices and your own server: there is no cloud service, no account with a third party, and no telemetry. One server can host several users, and each user can only reach their own photos.
 
 This repository currently contains the server (Rust). The iOS app (Swift) is in progress and an Android app (Kotlin) is planned; neither is usable yet. Contacts sync is planned too.
