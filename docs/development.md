@@ -98,6 +98,7 @@ The tasks below exist in `mise.toml` at the time of writing.
 | `docs:diagrams` | `scripts/docs-render.sh docs/img` | Renders every diagram to `docs/img/*.svg`. Needs PlantUML and plantroute. Commit the SVG files with the sources. |
 | `docs:links` | `scripts/docs-links.sh` | Every Markdown link between pages and every image link resolves, every `docs/img/*.svg` is used by a page, and every `docs/diagrams/*.puml` has its SVG. It does not need PlantUML, so CI runs it. Anchors (`#section`) are not checked. |
 | `docs:check` | `scripts/docs-check.sh` | Runs `docs:links`, checks the PlantUML syntax of every source, re-renders into a temporary folder and compares each SVG byte for byte with `docs/img`. Fails and lists the stale diagrams. Needs PlantUML and plantroute, so CI does not run it. |
+| `deps:check` | `scripts/dependabot-check.test.sh`, then `scripts/dependabot-check.sh` | Fails when a technology of the repository has no entry in `.github/dependabot.yml`. CI runs it. |
 | `docs:quickstart` | `scripts/quickstart.sh` with `BURROW_BIN=server/target/debug/burrow-server`, after `server:build` | Runs `scripts/quickstart.sh`, which mirrors the README Quickstart, in a temporary directory. It needs `openssl`, `curl` and `python3`. CI runs it. The script is a hand-kept copy of the README commands, not generated from them: any change to the README Quickstart must be mirrored in `scripts/quickstart.sh` by hand, and the other way round, or the task stops testing what the README tells readers to type. The two differ on purpose in a few places: the script uses a temporary directory and a free port instead of `$HOME/burrow-demo` and port 8443, waits for the server to answer instead of sleeping one second, merges some README steps (so it has fewer numbered steps) and checks every result instead of printing it. |
 
 `mise tasks` is the source of truth for this list. The server tests in `server/crates/burrow-server/tests/docs.rs` (run by `server:test`) also fail when a configuration key is missing from [configuration.md](configuration.md) or the usage line of a command is missing from [cli.md](cli.md).
@@ -172,10 +173,19 @@ The workflow is `.github/workflows/server.yml`. It runs on pushes to `main` and 
 - Checkout with `fetch-depth: 0`, which SonarCloud needs for blame and new-code detection, and `persist-credentials: false`.
 - `jdx/mise-action` installs the tools from `mise.toml`, with the iOS tools and the PlantUML binary disabled through `MISE_DISABLE_TOOLS`.
 - `mise run server:check` runs the same checks as you run locally. CI is the reference: local commands must match it.
+- `mise run deps:check` fails when Dependabot does not watch a technology of the repository.
 - `mise run docs:links` and `mise run docs:quickstart` run after the server checks. The quickstart task depends on `server:build`, so it builds the debug binary first, and it needs `openssl` and `python3`, which the runner has.
 - The SonarCloud scan runs after the checks. It is skipped for pull requests from forks, because forks do not receive the secret. The checks still run for those pull requests.
 
 Every third-party action is pinned to a full commit SHA, with the tag in a comment. When you upgrade an action, change the SHA and the comment together. Do not replace a SHA with a tag.
+
+## Dependency updates
+
+Dependabot reads `.github/dependabot.yml` and opens pull requests every week for Cargo (`server/`), npm (the admin UI tests) and the GitHub Actions, including the commit SHA and its tag comment.
+
+- A change that adds a technology adds its entry in the same change. `mise run deps:check` detects the usual manifests; add any other one to `scripts/dependabot-check.sh`.
+- Dependabot cannot read `mise.toml`. Update those tool versions by hand.
+- Dependabot pull requests do not receive the GitHub Actions secrets. The token for the SonarCloud scan must also be stored as a Dependabot secret, or the scan fails on those pull requests: `gh secret set SONARCLOUDKEY --app dependabot`.
 
 ## Conventions
 
