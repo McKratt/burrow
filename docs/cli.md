@@ -127,6 +127,7 @@ Behaviour:
 
 - If `--dir` is missing it is created with mode `0700`. If it exists it must be a directory that group and others cannot write to.
 - Refuses to run if `ca.key` or `ca.pem` already exists in that directory.
+- The CA key is ECDSA P-384, so everything it issues is signed with SHA-384. A CA with another key, such as the P-256 CA of an earlier build, is refused by the commands that read it.
 - The CA certificate is valid for 3650 days. The key is written first, then the certificate; a failure leaves neither file behind.
 
 Output:
@@ -325,7 +326,7 @@ Usage: burrow-server enroll sign [OPTIONS] --config <CONFIG> --ca-dir <CA_DIR> -
 | `--out <OUT>` | Where to write the PEM bundle. Required. Must not exist yet. |
 | `--confirm-key-fingerprint <CONFIRM_KEY_FINGERPRINT>` | The request key fingerprint shown on the device. Required when standard input is not a terminal. On a terminal the command asks for it instead. |
 
-Checks before anything is signed: the request is a P-256 key; the user exists and is active; the label is usable; the CA in `--ca-dir` is the CA trusted by the server.
+Checks before anything is signed: the request is a P-256 key signed with SHA-256, or a P-384 key signed with SHA-384; the user exists and is active; the label is usable; the CA in `--ca-dir` is the CA trusted by the server.
 
 #### How the key is confirmed
 
@@ -474,7 +475,7 @@ Behaviour:
 
 - Creates `--state-dir` with mode `0700` if it is missing. It must not be writable by group or others when it exists.
 - Refuses, and changes nothing, if any file it would create already exists. The exception is a renewal: if `admin-auth.json` exists (and is valid) and `admin-ca.pem`, `admin-cert.pem` and `admin-key.pem` are all missing, everything is created again. The account file is not touched, so the password stays, and no password is printed. Stale regular files `client/admin-client.pem` and `client/admin-client.key` are replaced; a symlink or a directory in their place is refused. If only some of the three files are missing, it refuses and changes nothing.
-- Creates the admin CA `Burrow admin CA` (ECDSA P-256, valid for 365 days) in memory. Its private key is never written and is dropped when `init` ends, so no further certificate can be issued under this CA. The CA signs the UI's server certificate (`serverAuth`, the `--san` names, 365 days) and one client certificate (`clientAuth`, subject `CN=Burrow admin`, a new P-256 key made by `init`, 365 days). The admin CA is separate from the device CA of the sync server.
+- Creates the admin CA `Burrow admin CA` (ECDSA P-384, valid for 365 days) in memory. Its private key is never written and is dropped when `init` ends, so `init` cannot issue another certificate under this CA (see [admin-ui.md](admin-ui.md#trust-the-admin-ca-recommended) for what that does not protect against). The CA signs the UI's server certificate (`serverAuth`, the `--san` names, 365 days) and one client certificate (`clientAuth`, subject `CN=Burrow admin`, a new P-384 key made by `init`, 365 days). The admin CA is separate from the device CA of the sync server.
 - On a fresh install, creates a random initial password for the single account `admin`. Only a salted hash of the password is stored.
 - On failure, removes the files it created. On a renewal, the stale `client/admin-client.pem` and `client/admin-client.key` it replaces are deleted before anything is written, and a failure afterwards does not bring them back (the old CA is already gone, so they would no longer work).
 

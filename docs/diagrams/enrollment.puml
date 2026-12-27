@@ -8,13 +8,13 @@ participant "CLI\nburrow-server enroll sign" as cli
 participant "Registry\n(SQLite)" as registry
 
 group Out of band (no network path to the server)
-  device -> device : 1. create P-256 key (stays on the device)
+  device -> device : 1. create P-256 or P-384 key (stays on the device)
   device -> device : 2. create certificate request (CSR, PEM)
   device -> admin : 3. CSR moves to the admin (copy, USB, QR...)
 end
 
 admin -> cli : 4. enroll sign ~-~-csr ~-~-user ~-~-label ~-~-out ~-~-ca-dir
-cli -> cli : 5. check CSR signature, P-256 key,\nthat the user exists and is enabled, the label
+cli -> cli : 5. check CSR signature, P-256 or P-384 key,\nthat the user exists and is enabled, the label
 cli -> admin : 6. ask for the fingerprint, **without showing it**\n(prompt on standard error)
 group Out of band (human comparison)
   admin -> device : 7. read the request key fingerprint shown on the device

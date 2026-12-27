@@ -24,7 +24,9 @@ use burrow_pki::{Authority, NewCa};
 use burrow_server::config::Config;
 use clap::{CommandFactory, Parser};
 use rustls::{
-    ClientConfig, RootCertStore,
+    ClientConfig, HandshakeKind, NamedGroup, RootCertStore,
+    client::{KeyShareSelection, KeyShareSelector},
+    crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs, aws_lc_rs::kx_group},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
 };
 use tokio::{
@@ -171,20 +173,32 @@ fn client_config_with(
     identity: Option<Identity>,
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Arc<ClientConfig> {
+    Arc::new(client_config_from(
+        aws_lc_rs::default_provider(),
+        ca_pem,
+        identity,
+        versions,
+    ))
+}
+
+fn client_config_from(
+    provider: CryptoProvider,
+    ca_pem: &str,
+    identity: Option<Identity>,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> ClientConfig {
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_slice(ca_pem.as_bytes()).unwrap())
         .unwrap();
-    let builder = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(versions)
-    .unwrap()
-    .with_root_certificates(roots);
-    Arc::new(match identity {
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots);
+    match identity {
         Some((certs, key)) => builder.with_client_auth_cert(certs, key).unwrap(),
         None => builder.with_no_client_auth(),
-    })
+    }
 }
 
 fn localhost() -> ServerName<'static> {
@@ -1464,4 +1478,79 @@ async fn the_listener_ignores_the_shared_handshake_timeout_of_the_config() {
     );
     drop(tcp);
     assert_served(&env, running.addr).await;
+}
+
+/// The admin's own client, offering only these key exchange groups.
+fn offering(env: &Env, groups: &[&'static dyn SupportedKxGroup]) -> ClientConfig {
+    client_config_from(
+        CryptoProvider {
+            kx_groups: groups.to_vec(),
+            ..aws_lc_rs::default_provider()
+        },
+        &fs::read_to_string(env.file(CA_FILE)).unwrap(),
+        Some(env.identity()),
+        &[&rustls::version::TLS13],
+    )
+}
+
+/// How the handshake went and which group it used, or why it failed.
+async fn key_exchange(
+    config: ClientConfig,
+    addr: SocketAddr,
+) -> std::io::Result<(Option<HandshakeKind>, Option<NamedGroup>)> {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(localhost(), tcp)
+        .await?;
+    let connection = tls.get_ref().1;
+    Ok((
+        connection.handshake_kind(),
+        connection
+            .negotiated_key_exchange_group()
+            .map(|group| group.name()),
+    ))
+}
+
+/// Sends a key share for the second group of the list only.
+#[derive(Debug)]
+struct SecondShareOnly;
+
+impl KeyShareSelector for SecondShareOnly {
+    fn select_key_shares(
+        &self,
+        _hint: Option<usize>,
+        _supported: &[&'static dyn SupportedKxGroup],
+    ) -> KeyShareSelection {
+        KeyShareSelection::new().with(1)
+    }
+}
+
+#[tokio::test]
+async fn the_admin_listener_accepts_only_the_listed_key_exchange_groups() {
+    let env = Env::new();
+    env.init();
+    let server = start(env.bind(allow_all()).await);
+    for group in [kx_group::X25519, kx_group::SECP256R1] {
+        let err = key_exchange(offering(&env, &[group]), server.addr)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HandshakeFailure"), "{err}");
+    }
+    for group in [
+        kx_group::SECP384R1MLKEM1024,
+        kx_group::X25519MLKEM768,
+        kx_group::SECP384R1,
+    ] {
+        let (_, negotiated) = key_exchange(offering(&env, &[group]), server.addr)
+            .await
+            .unwrap();
+        assert_eq!(negotiated, Some(group.name()));
+    }
+    let mut config = offering(&env, &[kx_group::X25519MLKEM768, kx_group::X25519]);
+    config.kx_selector = &SecondShareOnly;
+    let (kind, negotiated) = key_exchange(config, server.addr).await.unwrap();
+    assert_eq!(kind, Some(HandshakeKind::FullWithHelloRetryRequest));
+    assert_eq!(negotiated, Some(NamedGroup::X25519MLKEM768));
+    server.stop.send(()).unwrap();
+    server.task.await.unwrap();
 }

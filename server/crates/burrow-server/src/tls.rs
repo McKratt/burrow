@@ -5,6 +5,7 @@ use std::{fs::File, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, ServerConfig,
     SignatureScheme,
+    crypto::{CryptoProvider, aws_lc_rs, aws_lc_rs::kx_group},
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject},
     server::{
         NoServerSessionStorage, WebPkiClientVerifier,
@@ -14,9 +15,20 @@ use rustls::{
 
 use crate::{BoxError, config::Config, registry::Registry};
 
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    // Explicit provider, never installed process-wide.
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+/// The cryptography of both listeners (this one and the admin UI's): an explicit provider, never
+/// installed process-wide, that accepts these key exchange groups only. The order is not a
+/// preference: rustls takes a post-quantum group first, in the client's order. P-384 alone is for
+/// clients without post-quantum support; see `docs/security.md`.
+#[must_use]
+pub fn provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups: vec![
+            kx_group::SECP384R1MLKEM1024,
+            kx_group::X25519MLKEM768,
+            kx_group::SECP384R1,
+        ],
+        ..aws_lc_rs::default_provider()
+    })
 }
 
 /// Load every certificate of a PEM file; an empty file is an error.

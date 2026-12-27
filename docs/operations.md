@@ -56,7 +56,7 @@ Notes on the steps:
 
 Enrollment is offline. The server never sees a device private key, and there is no anonymous enrollment endpoint.
 
-1. The device creates a P-256 key and a PEM certificate request (CSR). It shows a SHA-256 fingerprint of the request's public key.
+1. The device creates a P-256 (or P-384) key and a PEM certificate request (CSR). It shows a SHA-256 fingerprint of the request's public key.
 2. The admin receives the CSR and runs:
 
    ```bash
@@ -268,7 +268,7 @@ There is no command to re-enable a user or a device, and no command to delete on
 - **Keep it on the local network.** Never forward its port through a router or put it behind a proxy or a Docker port mapping. The source address check only sees the peer address (see [admin-ui.md](admin-ui.md#security-model-and-limits)).
 - **Start with `--ca-dir` only when you sign or create the CA.** The process then reads `ca.key` while it runs. Restart it without `--ca-dir` when you are done.
 - **Its files** are in the `--state-dir` you chose at `init`: `admin-ca.pem`, `admin-cert.pem` (`0644`), `admin-key.pem` and `admin-auth.json` (`0600`), and the folder `client/` with the admin client certificate (`0644`) and its key (`0600`). The client key should be gone from the server once it is on the admin machine. Back them up with the registry if you want the same password after a restore; they are not encrypted. There is no CA key to back up: `init` never writes it, so no copy of the admin CA can sign anything.
-- **Password and certificates.** Changing the password ends every session. The admin CA, the UI's server certificate and the client certificate are all valid for 365 days. After that nothing connects until you renew. To renew, or to replace a lost admin machine's certificate, stop the UI, delete `admin-ca.pem`, `admin-cert.pem` and `admin-key.pem`, and run `init` again with the same `--config` and `--state-dir`. The password stays. Copy the new files to the admin machine again; the old client certificate stops working. Losing the password means deleting every file `init` created (including `client/admin-client.pem` and `client/admin-client.key`) and running `init` again, which prints a new password and a new CA. See [admin-ui.md](admin-ui.md#security-model-and-limits).
+- **Password and certificates.** Changing the password ends every session. The admin CA, the UI's server certificate and the client certificate are all valid for 365 days. After that nothing connects until you renew. To renew, or to replace a lost admin machine's certificate, stop the UI, delete `admin-ca.pem`, `admin-cert.pem` and `admin-key.pem`, and run `init` again with the same `--config` and `--state-dir`. The password stays. If the admin machine trusts the old CA, [remove that trust](admin-ui.md#trust-the-admin-ca-recommended) first. Copy the new files to the admin machine again; the old client certificate stops working. Losing the password means deleting every file `init` created (including `client/admin-client.pem` and `client/admin-client.key`) and running `init` again, which prints a new password and a new CA. See [admin-ui.md](admin-ui.md#security-model-and-limits).
 
 ## Certificate expiry and re-enrollment
 
@@ -305,6 +305,8 @@ Server certificates have no revocation list. If `server.key` is stolen, the only
 ### Replacing the CA
 
 The server accepts exactly one CA certificate. Replacing the CA therefore means enrolling every device again under the new CA. Plan the replacement before the 3650-day limit, not at the end of it.
+
+A CA created by an earlier build of Burrow has a P-256 key, and `enroll sign` and `ca issue-server` refuse it. `serve` does not check the algorithms of the files it is configured with, so replace it: create a new CA in an empty directory with `ca init`, point `ca_cert` at it, issue a new server certificate and enroll every device again.
 
 ## Registry backup and restore
 

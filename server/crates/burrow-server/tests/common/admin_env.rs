@@ -12,7 +12,7 @@ use burrow_server::{
     config::Config,
 };
 use clap::Parser;
-use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
+use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256, SignatureAlgorithm};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 
 use super::Identity;
@@ -120,7 +120,11 @@ impl AdminEnv {
 
     /// A device's key and CSR, as an app would make them: the key never leaves the "device".
     pub fn new_device_key() -> (KeyPair, String, String) {
-        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        Self::new_device_key_for(&PKCS_ECDSA_P256_SHA256)
+    }
+
+    pub fn new_device_key_for(alg: &'static SignatureAlgorithm) -> (KeyPair, String, String) {
+        let key = KeyPair::generate_for(alg).unwrap();
         let csr = CertificateParams::new(Vec::<String>::new())
             .unwrap()
             .serialize_request(&key)
@@ -139,7 +143,15 @@ impl AdminEnv {
 
     /// Enroll a new device for `user` through `enroll sign`, and return what the device holds.
     pub fn enroll(&self, user: &str, label: &str) -> Identity {
-        let (key, csr, shown) = Self::new_device_key();
+        self.enroll_with(user, label, Self::new_device_key())
+    }
+
+    pub fn enroll_with(
+        &self,
+        user: &str,
+        label: &str,
+        (key, csr, shown): (KeyPair, String, String),
+    ) -> Identity {
         let csr_path = self.write_csr(&format!("{label}.csr"), &csr);
         let bundle = self.dir.path().join(format!("{label}.pem"));
         self.run_ok(&[
