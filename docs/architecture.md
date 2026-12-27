@@ -32,7 +32,7 @@ A connection goes through these stages, in this order. Each stage can refuse the
 
 1. **Start-up** (once). `serve` reads the configuration, raises the soft open-files limit to the hard limit, opens the registry (it must already exist; only `init` creates it) and applies pending migrations, builds the TLS configuration, builds the photo store, deletes leftover temporary upload files from every share that passes its marker check, and only then binds the listening socket.
 2. **Accept loop.** A connection permit (`max_connections`) is taken before `accept()`. Over the cap, clients wait in the kernel backlog. Each accepted socket gets its own task.
-3. **TLS handshake**, bounded by `handshake_timeout_secs`. TLS 1.3 only, a client certificate is required. The verifier checks the chain against the CA certificate (the only trust root), then looks the certificate's fingerprint up in the registry. Any failure is a TLS alert and the connection ends.
+3. **TLS handshake**, bounded by `handshake_timeout_secs`. TLS 1.3 only, with the key exchange group `SecP384r1MLKEM1024`, `X25519MLKEM768` or `secp384r1`, and a client certificate is required. The verifier checks the chain against the CA certificate (the only trust root), then looks the certificate's fingerprint up in the registry. Any failure is a TLS alert and the connection ends.
 4. **Device connection cap.** The fingerprint is computed again from the certificate the handshake verified, and the connection is counted against `max_connections_per_device`. An excess connection is dropped before a byte is read from it.
 5. **HTTP setup.** The connection is served with HTTP/1.1 or HTTP/2 (chosen by ALPN). The stream is wrapped so that a connection that moves no application bytes for `idle_timeout_secs` is closed. HTTP/1 gets a header read timeout; HTTP/2 gets at most 16 concurrent streams and a 16 KiB header list limit. The device fingerprint is attached to the connection as a request extension that handlers cannot construct.
 6. **Registry layer.** A layer in front of every route, and in front of the fallback for unknown paths, looks the fingerprint up again for each request. If the device is allowed, the resulting `AuthenticatedUser` (user id, user name, device fingerprint) is attached to the request. Otherwise the request is answered `403` (the registry said no) or `503` (the registry gave no answer) and the connection is closed. There is no route that skips this layer.
@@ -127,7 +127,7 @@ A device is allowed when its row exists, `revoked_at` is empty, `expires_at` is 
 The server is built so that an iOS app and a later Android app can use it unchanged:
 
 - The transport is standard HTTPS: TLS 1.3 with a client certificate, HTTP/1.1 or HTTP/2.
-- Enrollment exchanges plain PEM files. The device makes a P-256 key and a PEM certificate request (`CERTIFICATE REQUEST`, ECDSA with SHA-256), and gets back a PEM bundle: its certificate followed by the CA certificate. See [enrollment.md](enrollment.md).
+- Enrollment exchanges plain PEM files. The device makes a P-256 key (or P-384) and a PEM certificate request (`CERTIFICATE REQUEST`, ECDSA with SHA-256, or SHA-384 for P-384), and gets back a PEM bundle: its certificate followed by the CA certificate. See [enrollment.md](enrollment.md).
 - Photos are identified by the SHA-256 of their bytes, named by a percent-encoded UTF-8 header and dated by an RFC 3339 header. See [api.md](api.md).
 - Nothing depends on an Apple service or an Apple-only format, and the server never learns which platform a client runs on.
 

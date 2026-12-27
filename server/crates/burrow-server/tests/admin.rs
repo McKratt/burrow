@@ -733,8 +733,8 @@ fn enroll_sign_refuses_unknown_and_disabled_users() {
 fn enroll_sign_refuses_bad_requests_and_labels() {
     let env = ready();
     env.add_user("alice");
-    let p384 = {
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    let ed25519 = {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
         rcgen::CertificateParams::new(Vec::<String>::new())
             .unwrap()
             .serialize_request(&key)
@@ -742,11 +742,11 @@ fn enroll_sign_refuses_bad_requests_and_labels() {
             .pem()
             .unwrap()
     };
-    let enrollment = Enrollment::new(&env, &p384);
+    let enrollment = Enrollment::new(&env, &ed25519);
     let err = enrollment
         .sign("alice", "phone", &["--confirm-key-fingerprint", "ab"])
         .unwrap_err();
-    assert!(err.contains("P-256"), "{err}");
+    assert!(err.contains("P-256") && err.contains("P-384"), "{err}");
 
     let enrollment = Enrollment::new(&env, "not a csr");
     assert!(
@@ -980,13 +980,20 @@ async fn a_device_enrolled_through_the_cli_connects_and_is_identified() {
     let env = AdminEnv::new();
     env.bootstrap();
     env.add_user("alice");
-    let device = env.enroll("alice", "phone");
+    // Both accepted device key types, against the P-384 CA of `ca init`.
+    let p384 = AdminEnv::new_device_key_for(&rcgen::PKCS_ECDSA_P384_SHA384);
+    let devices = [
+        env.enroll("alice", "phone"),
+        env.enroll_with("alice", "tablet", p384),
+    ];
     let mut server = start_server(&env.config()).await;
 
-    let (status, body) = whoami(server.addr, &env, &device).await.unwrap();
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"user\":\"alice\""), "{body}");
-    assert!(body.contains(&device.fingerprint), "{body}");
+    for device in &devices {
+        let (status, body) = whoami(server.addr, &env, device).await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"user\":\"alice\""), "{body}");
+        assert!(body.contains(&device.fingerprint), "{body}");
+    }
     server.stop();
 }
 

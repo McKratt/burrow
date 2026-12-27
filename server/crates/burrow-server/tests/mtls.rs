@@ -11,8 +11,15 @@ use std::{
 };
 
 use burrow_server::config::Limits;
-use common::{Client, Fixture, FixtureOptions, Response, Validity, blocking, client_config};
-use rustls::ClientConfig;
+use common::{
+    Client, Fixture, FixtureOptions, Response, Validity, blocking, client_config,
+    client_config_offering,
+};
+use rustls::{
+    ClientConfig, HandshakeKind, NamedGroup,
+    client::{KeyShareSelection, KeyShareSelector},
+    crypto::{SupportedKxGroup, aws_lc_rs::kx_group},
+};
 
 async fn fixture() -> (Fixture, common::RunningServer) {
     let fixture = Fixture::new(FixtureOptions::default());
@@ -760,4 +767,70 @@ async fn a_denied_http2_request_shuts_the_connection_down() {
         .await
         .expect("the server must end the connection after the denial")
         .unwrap();
+}
+
+#[tokio::test]
+async fn classical_key_exchange_below_384_bits_is_refused() {
+    let (fixture, server) = fixture().await;
+    for group in [kx_group::X25519, kx_group::SECP256R1] {
+        let config = client_config_offering(&fixture.ca.cert, Some(&fixture.alice), &[group]);
+        let addr = server.addr;
+        let err = blocking(move || Client::open(addr, config).expect_tls_rejection()).await;
+        assert_eq!(err, "received fatal alert: HandshakeFailure");
+    }
+}
+
+#[tokio::test]
+async fn each_listed_key_exchange_group_is_accepted_on_its_own() {
+    let (fixture, server) = fixture().await;
+    for group in [
+        kx_group::SECP384R1MLKEM1024,
+        kx_group::X25519MLKEM768,
+        kx_group::SECP384R1,
+    ] {
+        let config = client_config_offering(&fixture.ca.cert, Some(&fixture.alice), &[group]);
+        let addr = server.addr;
+        let (status, negotiated) = blocking(move || {
+            let mut client = Client::open(addr, config);
+            let status = client.get("/v1/whoami").unwrap().status;
+            (status, client.group())
+        })
+        .await;
+        assert_eq!(status, 200, "{:?}", group.name());
+        assert_eq!(negotiated, Some(group.name()));
+    }
+}
+
+/// Sends a key share for the second group of the list only.
+#[derive(Debug)]
+struct SecondShareOnly;
+
+impl KeyShareSelector for SecondShareOnly {
+    fn select_key_shares(
+        &self,
+        _hint: Option<usize>,
+        _supported: &[&'static dyn SupportedKxGroup],
+    ) -> KeyShareSelection {
+        KeyShareSelection::new().with(1)
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_sends_only_an_x25519_share_is_asked_for_the_hybrid() {
+    let (fixture, server) = fixture().await;
+    let mut config = client_config_offering(
+        &fixture.ca.cert,
+        Some(&fixture.alice),
+        &[kx_group::X25519MLKEM768, kx_group::X25519],
+    );
+    config.kx_selector = &SecondShareOnly;
+    let addr = server.addr;
+    let (kind, negotiated) = blocking(move || {
+        let mut client = Client::open(addr, config);
+        client.get("/v1/whoami").unwrap();
+        (client.handshake_kind(), client.group())
+    })
+    .await;
+    assert_eq!(kind, Some(HandshakeKind::FullWithHelloRetryRequest));
+    assert_eq!(negotiated, Some(NamedGroup::X25519MLKEM768));
 }

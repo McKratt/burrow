@@ -53,6 +53,7 @@ For the server, you need:
 | `rust` (latest stable, with the `llvm-tools` component) | Compiler, `clippy`, `rustfmt`, and the coverage instrumentation. The workspace uses edition 2024, so use a current toolchain. |
 | `aqua:taiki-e/cargo-llvm-cov` | Coverage reports for `server:coverage`. |
 | `cargo-deny` | Dependency audit for `server:audit`. |
+| `openssl` (command line, not installed by mise) | Some `burrow-pki` tests use it to make certificate requests that the Rust library cannot. |
 | `cmake` | Listed in `mise.toml` without a comment. The reason was not verified here. |
 
 For the documentation diagrams you need PlantUML. `mise.toml` installs the native PlantUML binary (version 1.2026.10) for macOS on arm64 and Linux on x86-64, so Java is not needed. The command it puts on the path is `plantuml`, which the `docs:*` tasks use. `docs:diagrams` and `docs:check` also need `plantroute` (arrow re-routing, from the mk-plantuml plugin), which mise does not install: put it on the path yourself, for instance in `~/.cargo/bin`.

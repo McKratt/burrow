@@ -15,6 +15,7 @@ The diagram below shows the components and the trust boundaries: devices talk to
 ## Security and privacy
 
 - Mutual TLS only (TLS 1.3, client certificate required). There is no plaintext port, no password, no token and no anonymous route, health checks included. An unauthenticated peer is rejected in the handshake and never reaches application code.
+- Every key Burrow creates is ECDSA P-384. Key exchange is hybrid post-quantum with clients that support one of the two accepted hybrid groups, and P-384 otherwise; authentication is not post-quantum yet. See [what is and is not covered](docs/security.md#elliptic-curves-and-the-post-quantum-transition).
 - Identity comes only from the verified client certificate (certificate, then device, then user in the registry). No header, path or body can name or change the user.
 - Per-user isolation: each user has their own share folder. Only the admin, on the server host (filesystem and CLI), can see everything. There is no remote admin API.
 - No telemetry, analytics or crash reporting. User names, file names, device labels and fingerprints are not logged at info level or above.
@@ -104,7 +105,7 @@ TOML
 "$BURROW" users add --config "$DEMO/burrow.toml" --name bob
 ```
 
-**8. Play alice's device: create its key and a certificate request.** The private key never leaves the device; only the request is handed to the admin. The key is created inside `(umask 077; ...)`, in a private directory, so it is never readable by others. The server accepts a PEM request with a P-256 key signed with ECDSA-SHA256.
+**8. Play alice's device: create its key and a certificate request.** The private key never leaves the device; only the request is handed to the admin. The key is created inside `(umask 077; ...)`, in a private directory, so it is never readable by others. The server accepts a PEM request with a P-256 key signed with ECDSA-SHA256, which is what a phone's secure hardware offers and what this demo makes, or with a P-384 key signed with ECDSA-SHA384 (`openssl req` then needs `-sha384`).
 
 ```bash
 (umask 077; openssl ecparam -name prime256v1 -genkey -noout -out "$DEMO/device-alice/device.key")

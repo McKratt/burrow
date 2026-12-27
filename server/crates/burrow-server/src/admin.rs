@@ -405,8 +405,8 @@ impl Enrollment {
     ///
     /// # Errors
     ///
-    /// Fails on an unreadable or invalid request, a non-P-256 key, an unknown or disabled user,
-    /// an unusable label, or a CA that is not the one the server trusts.
+    /// Fails on an unreadable or invalid request, a request that is not in an accepted form, an
+    /// unknown or disabled user, an unusable label, or a CA that is not the one the server trusts.
     pub fn prepare(
         config: &Config,
         ca_dir: &Path,

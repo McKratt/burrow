@@ -380,9 +380,36 @@ pub fn client_config(
     identity: Option<&Identity>,
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> ClientConfig {
+    client_config_with(provider(), trusted_ca, identity, versions)
+}
+
+/// A TLS 1.3 client that offers only these key exchange groups.
+pub fn client_config_offering(
+    trusted_ca: &CertificateDer<'static>,
+    identity: Option<&Identity>,
+    groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+) -> ClientConfig {
+    let provider = rustls::crypto::CryptoProvider {
+        kx_groups: groups.to_vec(),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    };
+    client_config_with(
+        Arc::new(provider),
+        trusted_ca,
+        identity,
+        &[&rustls::version::TLS13],
+    )
+}
+
+fn client_config_with(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    trusted_ca: &CertificateDer<'static>,
+    identity: Option<&Identity>,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> ClientConfig {
     let mut roots = RootCertStore::empty();
     roots.add(trusted_ca.clone()).unwrap();
-    let builder = ClientConfig::builder_with_provider(provider())
+    let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .unwrap()
         .with_root_certificates(roots);
@@ -469,6 +496,14 @@ impl Client {
 
     pub fn handshake_kind(&self) -> Option<rustls::HandshakeKind> {
         self.stream.conn.handshake_kind()
+    }
+
+    /// The key exchange group of this connection.
+    pub fn group(&self) -> Option<rustls::NamedGroup> {
+        self.stream
+            .conn
+            .negotiated_key_exchange_group()
+            .map(|group| group.name())
     }
 
     pub fn alpn(&self) -> Option<Vec<u8>> {

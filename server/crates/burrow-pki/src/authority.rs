@@ -9,17 +9,20 @@ use std::{fmt, net::IpAddr};
 
 use aws_lc_rs::{
     encoding::AsDer,
-    signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair},
+    signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair},
 };
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType,
-    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P384_SHA384,
     PublicKey, PublicKeyData, SanType, SerialNumber,
 };
 use time::{Duration, OffsetDateTime};
 use x509_parser::{
     certification_request::X509CertificationRequest,
-    oid_registry::{OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_SIG_ECDSA_WITH_SHA256},
+    oid_registry::{
+        OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_NIST_EC_P384, OID_SIG_ECDSA_WITH_SHA256,
+        OID_SIG_ECDSA_WITH_SHA384,
+    },
     prelude::{FromDer, X509Certificate},
 };
 
@@ -51,7 +54,11 @@ impl fmt::Display for PkiError {
         match self {
             Self::Rcgen(err) => write!(f, "certificate error: {err}"),
             Self::InvalidCsr(why) => write!(f, "invalid certificate request: {why}"),
-            Self::UnsupportedKey(why) => write!(f, "the request key must be P-256: {why}"),
+            Self::UnsupportedKey(why) => write!(
+                f,
+                "the request must be a P-256 key signed with ECDSA-SHA256 or a P-384 key signed \
+                 with ECDSA-SHA384 (openssl req needs -sha384 for a P-384 key): {why}"
+            ),
             Self::InvalidName(why) => write!(f, "invalid name: {why}"),
             Self::InvalidCa(why) => write!(f, "unusable certificate authority: {why}"),
         }
@@ -102,9 +109,9 @@ struct ParsedCsr {
     spki_der: Vec<u8>,
 }
 
-/// rcgen's own default key is P-384, so P-256 is always asked for explicitly.
+/// Every key Burrow generates. A P-384 key also makes a CA sign with SHA-384.
 fn new_key() -> Result<KeyPair, rcgen::Error> {
-    KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+    KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
 }
 
 fn now() -> OffsetDateTime {
@@ -134,7 +141,7 @@ fn ca_params(common_name: &str, now: OffsetDateTime, valid_days: i64) -> Certifi
 
 /// The private key (PKCS#8 DER) as a SEC1 `EC PRIVATE KEY` PEM, with LF line endings.
 fn sec1_pem(pkcs8_der: &[u8]) -> Result<String, PkiError> {
-    let der = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8_der)
+    let der = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, pkcs8_der)
         .ok()
         .and_then(|pair| pair.private_key().as_der().ok())
         .ok_or(rcgen::Error::RingUnspecified)?;
@@ -145,7 +152,7 @@ fn sec1_pem(pkcs8_der: &[u8]) -> Result<String, PkiError> {
 }
 
 impl NewCa {
-    /// Create a P-256 certificate authority that can only sign end-entity certificates.
+    /// Create a P-384 certificate authority that can only sign end-entity certificates.
     ///
     /// # Errors
     ///
@@ -171,7 +178,7 @@ pub struct Authority {
 }
 
 impl Authority {
-    /// Create a P-256 CA in memory, valid for `valid_days`, that can only sign end-entity
+    /// Create a P-384 CA in memory, valid for `valid_days`, that can only sign end-entity
     /// certificates. The private key never leaves the returned value: it is not serialized.
     ///
     /// # Errors
@@ -189,11 +196,13 @@ impl Authority {
         })
     }
 
-    /// Load a CA from its PEM files, checking it really is a CA and that the key matches.
+    /// Load a CA from its PEM files, checking it really is a CA, that its key is P-384 and that
+    /// the private key matches.
     ///
     /// # Errors
     ///
-    /// Fails when either file is not valid, the certificate is not a CA, or the key is not its key.
+    /// Fails when either file is not valid, the certificate is not a CA, its key is not P-384, or
+    /// the private key is not its key.
     pub fn from_pem(cert_pem: &str, key_pem: &str) -> Result<Self, PkiError> {
         let invalid = |why: &str| PkiError::InvalidCa(why.to_owned());
         let cert_der = single_pem_contents(cert_pem, "CERTIFICATE")
@@ -208,6 +217,14 @@ impl Authority {
             .is_some_and(|bc| bc.value.ca)
         {
             return Err(invalid("the certificate is not a CA"));
+        }
+        // An older P-256 CA would go on signing with SHA-256.
+        let curve = cert.public_key().algorithm.parameters.as_ref();
+        if curve.and_then(|p| p.as_oid().ok()) != Some(OID_NIST_EC_P384) {
+            return Err(invalid(
+                "its key is not ECDSA P-384: move it away, create a new one with `ca init` and \
+                 enroll every device again",
+            ));
         }
         if cert.public_key().raw != key.subject_public_key_info().as_slice() {
             return Err(invalid(
@@ -265,7 +282,8 @@ impl Authority {
     ///
     /// # Errors
     ///
-    /// Fails when the request is invalid, tampered with or not P-256, or the label is unusable.
+    /// Fails when the request is invalid, tampered with or not in an accepted form (P-256 with
+    /// SHA-256, or P-384 with SHA-384), or the label is unusable.
     pub fn issue_client(&self, csr_pem: &str, label: &str) -> Result<IssuedClient, PkiError> {
         let label = sanitize_label(label)?;
         let csr = parse_csr(csr_pem)?;
@@ -293,7 +311,7 @@ impl Authority {
         })
     }
 
-    /// Issue a client certificate together with a fresh P-256 key, for a holder that has no
+    /// Issue a client certificate together with a fresh P-384 key, for a holder that has no
     /// device to make a certificate request: the certificate and its key are both returned.
     /// The usages are the same as [`Authority::issue_client`]'s.
     ///
@@ -406,42 +424,50 @@ fn is_dns_name(name: &str) -> bool {
         })
 }
 
-/// Parse a request, verify its self-signature and require a P-256 key. The request is decoded
-/// once: the DER is taken from the PEM (one block, the right label, nothing after it), and
-/// every check below is made on that same DER.
+/// Parse a request, require one of the two accepted forms (P-256 signed with SHA-256, P-384 signed
+/// with SHA-384, uncompressed point) and verify its self-signature. The request is decoded once:
+/// the DER is taken from the PEM (one block, the right label, nothing after it), and every check
+/// below is made on that same DER.
 fn parse_csr(csr_pem: &str) -> Result<ParsedCsr, PkiError> {
     let invalid = |why: &str| PkiError::InvalidCsr(why.to_owned());
     let der = single_pem_contents(csr_pem, CSR_PEM_LABEL)
         .ok_or_else(|| invalid("not a single PEM certificate request"))?;
-    // Verifies the request's signature: a request that does not prove possession of its key is refused.
-    let params = CertificateSigningRequestParams::from_der(&der.as_slice().into())?;
     let (rest, request) = X509CertificationRequest::from_der(&der)
         .map_err(|_| invalid("not a certificate request"))?;
     if !rest.is_empty() {
         return Err(invalid("data after the certificate request"));
     }
-    if request.signature_algorithm.algorithm != OID_SIG_ECDSA_WITH_SHA256 {
-        return Err(PkiError::UnsupportedKey(format!(
-            "signature algorithm {}",
-            request.signature_algorithm.algorithm
-        )));
-    }
+    // Before the signature: rcgen calls what it cannot verify (P-521, SHA-512) a bad signature.
     let spki = &request.certification_request_info.subject_pki;
+    if spki.algorithm.algorithm != OID_KEY_TYPE_EC_PUBLIC_KEY {
+        return Err(PkiError::UnsupportedKey(
+            "another key type was given".into(),
+        ));
+    }
     let curve = spki
         .algorithm
         .parameters
         .as_ref()
         .and_then(|p| p.as_oid().ok());
+    let (signature, point_len) = match curve {
+        Some(curve) if curve == OID_EC_P256 => (OID_SIG_ECDSA_WITH_SHA256, 65),
+        Some(curve) if curve == OID_NIST_EC_P384 => (OID_SIG_ECDSA_WITH_SHA384, 97),
+        _ => return Err(PkiError::UnsupportedKey("another curve was given".into())),
+    };
     let point = &spki.subject_public_key.data;
-    if spki.algorithm.algorithm != OID_KEY_TYPE_EC_PUBLIC_KEY
-        || curve != Some(OID_EC_P256)
-        || point.len() != 65
-        || point.first() != Some(&4)
-    {
+    if point.len() != point_len || point.first() != Some(&4) {
         return Err(PkiError::UnsupportedKey(
-            "another key type or curve was given".into(),
+            "the public key point is not uncompressed".into(),
         ));
     }
+    if request.signature_algorithm.algorithm != signature {
+        return Err(PkiError::UnsupportedKey(format!(
+            "signature algorithm {}",
+            request.signature_algorithm.algorithm
+        )));
+    }
+    // Verifies the request's signature: a request that does not prove possession of its key is refused.
+    let params = CertificateSigningRequestParams::from_der(&der.as_slice().into())?;
     Ok(ParsedCsr {
         public_key: params.public_key,
         spki_der: spki.raw.to_vec(),
@@ -483,16 +509,22 @@ pub fn sanitize_label(label: &str) -> Result<String, PkiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_lc_rs::signature::ECDSA_P384_SHA384_ASN1_SIGNING;
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
         PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_ED25519, PublicKeyData, SanType,
     };
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
     use x509_parser::{
         extensions::ParsedExtension,
         oid_registry::{
-            OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER,
-            OID_X509_EXT_BASIC_CONSTRAINTS, OID_X509_EXT_EXTENDED_KEY_USAGE,
-            OID_X509_EXT_KEY_USAGE, OID_X509_EXT_SUBJECT_KEY_IDENTIFIER,
+            OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_NIST_EC_P384, OID_SIG_ECDSA_WITH_SHA384,
+            OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER, OID_X509_EXT_BASIC_CONSTRAINTS,
+            OID_X509_EXT_EXTENDED_KEY_USAGE, OID_X509_EXT_KEY_USAGE,
+            OID_X509_EXT_SUBJECT_KEY_IDENTIFIER,
         },
         prelude::*,
         x509::SubjectPublicKeyInfo,
@@ -502,16 +534,24 @@ mod tests {
         KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap()
     }
 
-    fn assert_p256(spki: &SubjectPublicKeyInfo<'_>) {
+    fn p384_key() -> KeyPair {
+        KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap()
+    }
+
+    fn curve_of<'a>(spki: &'a SubjectPublicKeyInfo<'_>) -> x509_parser::der_parser::Oid<'a> {
         assert_eq!(spki.algorithm.algorithm, OID_KEY_TYPE_EC_PUBLIC_KEY);
+        spki.algorithm
+            .parameters
+            .as_ref()
+            .unwrap()
+            .as_oid()
+            .unwrap()
+    }
+
+    fn assert_sha384(cert: &X509Certificate<'_>) {
         assert_eq!(
-            spki.algorithm
-                .parameters
-                .as_ref()
-                .unwrap()
-                .as_oid()
-                .unwrap(),
-            OID_EC_P256
+            cert.signature_algorithm.algorithm,
+            OID_SIG_ECDSA_WITH_SHA384
         );
     }
 
@@ -543,7 +583,8 @@ mod tests {
         let ku = cert.key_usage().unwrap().unwrap().value;
         assert!(ku.key_cert_sign() && ku.crl_sign());
         assert!(!ku.digital_signature());
-        assert_p256(cert.public_key());
+        assert_eq!(curve_of(cert.public_key()), OID_NIST_EC_P384);
+        assert_sha384(&cert);
         assert_eq!(cert.tbs_certificate.raw_serial().len(), 16);
         let years = (cert.validity().not_after.timestamp()
             - cert.validity().not_before.timestamp())
@@ -608,7 +649,8 @@ mod tests {
 
         assert_eq!(leaf.subject().to_string(), "CN=Alice's phone");
         // The set of extensions is closed: anything new shows up here.
-        assert_p256(leaf.public_key());
+        assert_eq!(curve_of(leaf.public_key()), OID_EC_P256);
+        assert_sha384(&leaf);
         let mut oids: Vec<_> = leaf
             .extensions()
             .iter()
@@ -743,17 +785,144 @@ mod tests {
         );
     }
 
+    /// What the `openssl` command prints: rcgen cannot make a request whose digest does not
+    /// match its curve, or whose point is compressed.
+    fn openssl(args: &[&str], input: &str) -> String {
+        let mut child = Command::new("openssl")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the openssl command is installed");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "openssl {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn openssl_csr(new_key: &[&str], digest: &str) -> String {
+        let mut args = vec!["req", "-new", "-nodes", "-keyout", "/dev/null"];
+        args.extend([digest, "-subj", "/CN=device", "-newkey"]);
+        args.extend(new_key);
+        openssl(&args, "")
+    }
+
+    fn ec_csr(curve: &str, digest: &str) -> String {
+        let curve = format!("ec_paramgen_curve:{curve}");
+        openssl_csr(&["ec", "-pkeyopt", &curve], digest)
+    }
+
     #[test]
-    fn a_csr_key_that_is_not_p256_is_refused() {
+    fn both_accepted_request_forms_are_issued() {
         let authority = authority();
-        for alg in [&PKCS_ECDSA_P384_SHA384, &PKCS_ED25519] {
-            let key = KeyPair::generate_for(alg).unwrap();
-            let csr = plain_csr(&key);
-            let err = authority.issue_client(&csr, "phone").unwrap_err();
-            assert!(matches!(err, PkiError::UnsupportedKey(_)), "{err}");
-            let err = csr_key_fingerprint(&csr).unwrap_err();
-            assert!(matches!(err, PkiError::UnsupportedKey(_)), "{err}");
+        let csrs = [
+            plain_csr(&p256_key()),
+            plain_csr(&p384_key()),
+            ec_csr("P-256", "-sha256"),
+            ec_csr("P-384", "-sha384"),
+        ];
+        for csr in csrs {
+            let issued = authority.issue_client(&csr, "phone").unwrap();
+            let leaf = parsed(&issued.cert_der);
+            assert_sha384(&leaf);
+            let csr_der = der_of(&csr);
+            let (_, request) = X509CertificationRequest::from_der(&csr_der).unwrap();
+            assert_eq!(
+                leaf.public_key().raw,
+                request.certification_request_info.subject_pki.raw
+            );
+            assert_eq!(
+                csr_key_fingerprint(&csr).unwrap(),
+                crate::fingerprint(leaf.public_key().raw)
+            );
         }
+    }
+
+    #[test]
+    fn every_other_request_form_is_refused_and_the_accepted_forms_are_named() {
+        let authority = authority();
+        let compressed_key = openssl(
+            &[
+                "ecparam",
+                "-name",
+                "secp384r1",
+                "-genkey",
+                "-noout",
+                "-conv_form",
+                "compressed",
+            ],
+            "",
+        );
+        // `req` alone would write the point uncompressed again.
+        let compressed_key = openssl(&["ec", "-conv_form", "compressed"], &compressed_key);
+        let compressed = openssl(
+            &[
+                "req",
+                "-new",
+                "-key",
+                "/dev/stdin",
+                "-sha384",
+                "-subj",
+                "/CN=device",
+            ],
+            &compressed_key,
+        );
+        let compressed_der = der_of(&compressed);
+        let (_, request) = X509CertificationRequest::from_der(&compressed_der).unwrap();
+        let point = &request
+            .certification_request_info
+            .subject_pki
+            .subject_public_key
+            .data;
+        assert_eq!(point.len(), 49, "the request must hold a compressed point");
+        let ed25519 = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        for (what, csr) in [
+            ("P-256 with SHA-384", ec_csr("P-256", "-sha384")),
+            ("P-384 with SHA-256", ec_csr("P-384", "-sha256")),
+            ("P-384 with SHA-512", ec_csr("P-384", "-sha512")),
+            ("P-521", ec_csr("P-521", "-sha512")),
+            ("RSA", openssl_csr(&["rsa:3072"], "-sha256")),
+            ("Ed25519", plain_csr(&ed25519)),
+            ("a compressed point", compressed),
+        ] {
+            for err in [
+                authority.issue_client(&csr, "phone").unwrap_err(),
+                csr_key_fingerprint(&csr).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(err, PkiError::UnsupportedKey(_)),
+                    "{what}: {err:?}"
+                );
+                let message = err.to_string();
+                for word in ["P-256", "P-384", "-sha384"] {
+                    assert!(message.contains(word), "{what}: {message}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_ca_whose_key_is_not_p384_is_refused() {
+        let key = p256_key();
+        let params = ca_params("Old CA", now(), 30);
+        let cert = params.self_signed(&key).unwrap();
+        let err = Authority::from_pem(&cert.pem(), &key.serialize_pem())
+            .err()
+            .unwrap();
+        assert!(matches!(err, PkiError::InvalidCa(_)), "{err}");
+        let message = err.to_string();
+        assert!(message.contains("P-384"), "{message}");
+        assert!(message.contains("ca init"), "{message}");
     }
 
     #[test]
@@ -986,7 +1155,8 @@ mod tests {
         let (_, ca) = X509Certificate::from_der(&ca_der).unwrap();
         cert.verify_signature(Some(ca.public_key())).unwrap();
         // The key file is loadable and matches the certificate.
-        assert_p256(cert.public_key());
+        assert_eq!(curve_of(cert.public_key()), OID_NIST_EC_P384);
+        assert_sha384(&cert);
         let key = KeyPair::from_pem(&issued.key_pem).unwrap();
         assert_eq!(
             cert.public_key().raw,
@@ -1054,7 +1224,8 @@ mod tests {
         assert_eq!(bc.path_len_constraint, Some(0), "pathLen must be 0");
         let ku = cert.key_usage().unwrap().unwrap().value;
         assert!(ku.key_cert_sign() && ku.crl_sign() && !ku.digital_signature());
-        assert_p256(cert.public_key());
+        assert_eq!(curve_of(cert.public_key()), OID_NIST_EC_P384);
+        assert_sha384(&cert);
         assert_eq!(cert.tbs_certificate.raw_serial().len(), 16);
         cert.verify_signature(None).expect("self-signed");
         let end = cert.validity().not_after.timestamp();
@@ -1111,7 +1282,8 @@ mod tests {
         let der = der_of(&issued.cert_pem);
         let leaf = parsed(&der);
         assert_eq!(leaf.subject().to_string(), "CN=Burrow admin");
-        assert_p256(leaf.public_key());
+        assert_eq!(curve_of(leaf.public_key()), OID_NIST_EC_P384);
+        assert_sha384(&leaf);
         assert_closed_client_extension_set(&leaf);
         assert_eq!(leaf.tbs_certificate.raw_serial().len(), 16);
         let ca_der = der_of(authority.cert_pem());
@@ -1147,19 +1319,17 @@ mod tests {
         assert!(issued.key_pem.ends_with("-----END EC PRIVATE KEY-----\n"));
         assert!(!issued.key_pem.contains('\r'));
         assert_eq!(::pem::parse_many(&issued.key_pem).unwrap().len(), 1);
-        // RFC 5915: SEQUENCE { INTEGER 1, OCTET STRING (32), [0] prime256v1, [1] BIT STRING (65) }.
+        // RFC 5915: SEQUENCE { INTEGER 1, OCTET STRING (48), [0] secp384r1, [1] BIT STRING (97) }.
         let der = block.contents();
-        assert_eq!(der.len(), 121);
-        assert_eq!(der[..7], [0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20]);
+        assert_eq!(der.len(), 167);
+        assert_eq!(der[..8], [0x30, 0x81, 0xa4, 0x02, 0x01, 0x01, 0x04, 0x30]);
         assert_eq!(
-            der[39..52],
-            [
-                0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0xa1
-            ]
+            der[56..66],
+            [0xa0, 0x07, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, 0xa1]
         );
-        // aws-lc reads the DER back as a P-256 key whose public key is the certificate's.
+        // aws-lc reads the DER back as a P-384 key whose public key is the certificate's.
         let pair =
-            EcdsaKeyPair::from_private_key_der(&ECDSA_P256_SHA256_ASN1_SIGNING, der).unwrap();
+            EcdsaKeyPair::from_private_key_der(&ECDSA_P384_SHA384_ASN1_SIGNING, der).unwrap();
         let cert_der = der_of(&issued.cert_pem);
         let cert = parsed(&cert_der);
         let point = &cert.public_key().subject_public_key.data;
@@ -1167,14 +1337,14 @@ mod tests {
             aws_lc_rs::signature::KeyPair::public_key(&pair).as_ref(),
             &point[..]
         );
-        assert_eq!(der[der.len() - 65..], **point);
+        assert_eq!(der[der.len() - 97..], **point);
         // A signature made with the key verifies under the certificate's public key.
         let message = b"burrow admin client";
         let signature = pair
             .sign(&aws_lc_rs::rand::SystemRandom::new(), message)
             .unwrap();
         aws_lc_rs::signature::UnparsedPublicKey::new(
-            &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1,
+            &aws_lc_rs::signature::ECDSA_P384_SHA384_ASN1,
             point,
         )
         .verify(message, signature.as_ref())
@@ -1182,13 +1352,12 @@ mod tests {
     }
 
     #[test]
-    fn a_key_that_is_not_pkcs8_p256_cannot_be_converted() {
+    fn a_key_that_is_not_pkcs8_p384_cannot_be_converted() {
         assert!(matches!(
             sec1_pem(b"not a key"),
             Err(PkiError::Rcgen(rcgen::Error::RingUnspecified))
         ));
-        let p384 = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
-        assert!(sec1_pem(&p384.serialize_der()).is_err());
+        assert!(sec1_pem(&p256_key().serialize_der()).is_err());
     }
 
     #[test]
@@ -1250,7 +1419,7 @@ mod tests {
     fn errors_describe_their_cause() {
         for (err, word) in [
             (PkiError::InvalidCsr("x".into()), "certificate request"),
-            (PkiError::UnsupportedKey("x".into()), "P-256"),
+            (PkiError::UnsupportedKey("x".into()), "P-384"),
             (PkiError::InvalidName("x".into()), "invalid"),
             (PkiError::InvalidCa("x".into()), "authority"),
             (

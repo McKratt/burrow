@@ -61,11 +61,11 @@ burrow-server users add --config /etc/burrow/config.toml --name alice
 
 ### Device: make the key and the request
 
-The device generates a P-256 key pair, keeps the private key in its key store, and builds a PKCS#10 certificate request signed with that key. Then it shows the admin the SHA-256 of the request's public key, see [the fingerprints](#the-fingerprints) below.
+The device generates a P-256 key pair (or P-384, where its secure hardware offers it), keeps the private key in its key store, and builds a PKCS#10 certificate request signed with that key. Then it shows the admin the SHA-256 of the request's public key, see [the fingerprints](#the-fingerprints) below.
 
 The client app needs the CA fingerprint from the admin, which is how it must check the CA later. See [what a client app must implement](#what-a-client-app-developer-must-implement).
 
-The request is sent to the admin in any way the admin can receive a file. It is not secret. It contains only the public key and the signature.
+The request is sent to the admin in any way the admin can receive a file. It contains no private key, only the public key and the signature. Where you can, use a channel others cannot read: a public key is what an attack on the elliptic-curve discrete logarithm would start from (see [security.md](security.md#elliptic-curves-and-the-post-quantum-transition)).
 
 ### Admin: sign the request
 
@@ -83,7 +83,7 @@ The command does the following, in this order:
 
 1. Looks up the user. A disabled user or an unknown user is refused.
 2. Cleans the label (see [the certificate](#what-the-certificate-contains)).
-3. Reads the request, checks that it is a single PEM block, verifies its signature and checks that the key is P-256.
+3. Reads the request, checks that it is a single PEM block, checks that the key is P-256 signed with SHA-256 or P-384 signed with SHA-384, and verifies its signature.
 4. Loads the CA from `--ca-dir` and checks that it is the CA in `ca_cert`.
 5. Asks the admin to confirm the key. On a terminal the command prompts for the fingerprint shown on the device. Without a terminal, the `--confirm-key-fingerprint <hex>` option is required. Nothing is signed without a correct confirmation.
 6. Prints the request key fingerprint, issues the certificate, writes the bundle and registers the device.
@@ -94,7 +94,7 @@ The command prints the device certificate fingerprint and the expiry date. It ne
 
 ### Admin: return the bundle
 
-The bundle is a PEM file with two certificates: the device certificate first, then the CA certificate. Send it back to the device by any file channel. It contains no secret, so it may be read by anyone along the way. Its integrity matters, and the client app must check it (a requirement, not implemented in this repository yet), see below.
+The bundle is a PEM file with two certificates: the device certificate first, then the CA certificate. Send it back to the device by any file channel. It contains no private key, but it does hold the device's public key, so prefer a channel others cannot read. Its integrity matters, and the client app must check it (a requirement, not implemented in this repository yet), see below.
 
 ### Device: install and verify the bundle
 
@@ -120,7 +120,8 @@ The server builds every device certificate from scratch. It takes only the publi
 | --- | --- |
 | Subject common name | The device label, cleaned. Control characters are removed, the ends are trimmed, and the result is capped at 64 characters. A label that is empty after cleaning is refused. A label with a Unicode format character is refused rather than cleaned, because such characters can make two labels look alike. |
 | Issuer | `Burrow CA` |
-| Public key | The request's P-256 key |
+| Public key | The request's P-256 or P-384 key |
+| Signature | ECDSA with SHA-384, by the P-384 CA key |
 | Serial number | 16 random bytes, positive, with a non-zero first byte |
 | Not before | The issue time minus 5 minutes, so a device with a slow clock still accepts it |
 | Not after | The issue time plus 365 days, and never later than the CA's own expiry |
@@ -150,7 +151,7 @@ The enrollment exchange uses ordinary files, so anyone who can touch the files i
 | Replace the bundle's device certificate on the way back | The device gets a certificate for a key it does not hold. | Requirement on the client app, not implemented in this repository yet: it must check that the certificate holds its own public key. |
 | Replace the bundle's CA certificate, or the whole bundle | The device gets a CA it did not pin. | Requirement on the client app, not implemented in this repository yet: it must compare the CA fingerprint with the value the admin gave it, and accept only a bundle signed by that pinned CA. |
 | Stop or delete the files | Enrollment fails. | No device is registered, or the bundle is missing. The admin retries. |
-| Read the request or the bundle | Nothing useful. | The request holds only public data. The bundle holds no private key. |
+| Read the request or the bundle | The attacker learns the device's public key. | Neither holds a private key, so this gives no access today. A future attack on the elliptic-curve discrete logarithm would start from the public key: see [security.md](security.md#elliptic-curves-and-the-post-quantum-transition). |
 
 The fingerprint check is what closes the gap. The attacker can change the files, but the value that must match is shown on the device's own screen, and the attacker cannot change that screen. A changed request then produces a different fingerprint, and the admin refuses to sign.
 
@@ -189,9 +190,9 @@ Server certificates also have no renewal or revocation list. The server certific
 
 Keep the private key on the device, and verify the bundle before use. Each point below is a requirement on the client, because the server cannot check any of it.
 
-1. **Generate the key on the device.** Create a P-256 key pair with the platform's key store. Where the platform allows it, mark the key as non-exportable.
+1. **Generate the key on the device.** Create the key pair in the platform's secure hardware and mark it as non-exportable: P-256 in the Secure Enclave or StrongBox. Use P-384 only where the hardware offers it: a non-exportable P-256 key is preferred over a P-384 key held in software.
 2. **Never export or transmit the private key.** Do not write it to a file, do not log it, and do not send it to any server, including the Burrow server.
-3. **Build the request.** Create a PKCS#10 request signed with `ecdsa-with-SHA256`, containing the P-256 public key in uncompressed form (65 bytes, starting with `0x04`). Encode it as one PEM block with the label `CERTIFICATE REQUEST`, with nothing after it. The server ignores the subject and the extensions in the request.
+3. **Build the request.** Create a PKCS#10 request containing the public key in uncompressed form (starting with `0x04`) and signed with `ecdsa-with-SHA256` for a P-256 key (65 bytes) or `ecdsa-with-SHA384` for a P-384 key (97 bytes). Any other combination is refused: `openssl req` signs with SHA-256 by default, so pass `-sha384` for a P-384 key. Encode it as one PEM block with the label `CERTIFICATE REQUEST`, with nothing after it. The server ignores the subject and the extensions in the request.
 4. **Show the request key fingerprint.** Display the SHA-256 of the request's SubjectPublicKeyInfo DER, in lowercase hexadecimal, so the admin can type it. Show it on the device screen only, not in a message.
 5. **Hold the CA fingerprint.** Obtain the CA fingerprint from the admin, and keep it for the verification in step 6.
 6. **Verify the bundle before storing it.**
@@ -202,7 +203,7 @@ Keep the private key on the device, and verify the bundle before use. Each point
    - Its extended key usage must be `clientAuth`, and the current time must be inside its validity period.
    Discard the bundle if any check fails.
 7. **Pin the CA.** Use only the verified CA to check the server certificate. Check that the server certificate's names include the host the app connects to.
-8. **Use the device key for client authentication.** Present the device certificate and its key in the TLS handshake. Use TLS 1.3, as the server requires.
+8. **Use the device key for client authentication.** Present the device certificate and its key in the TLS handshake. Use TLS 1.3, as the server requires, with a TLS library that offers `SecP384r1MLKEM1024`, `X25519MLKEM768` or `secp384r1`.
 9. **Handle refusals.** A `CertificateRequired`, `UnknownCA`, `CertificateExpired` or `AccessDenied` alert means the device cannot connect with this certificate. Show the user a message. Retry only with a backoff (for example doubling the delay, up to some minutes), never in a tight loop. The first four alerts will not go away by retrying. An `AccessDenied` has several causes that the client cannot tell apart: the device was revoked, its user was disabled, the registry expired it, the registry was locked or missing, or a lookup cap was full at that instant. The last two are temporary, so a client that gets `AccessDenied` keeps its identity and retries later with a backoff, and asks the user to contact the admin if it keeps happening.
 10. **Warn before expiry.** Tell the user to enroll again before the 365 days run out, see [renewal](#renewal).
 

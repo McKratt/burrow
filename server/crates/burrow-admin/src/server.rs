@@ -17,7 +17,7 @@ use burrow_server::{
     admin::{ensure_dir, require_absent, write_new},
     config::Config,
     idle::IdleTimeout,
-    tls::{load_ca_cert, load_certs, load_private_key},
+    tls::{load_ca_cert, load_certs, load_private_key, provider},
 };
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -261,7 +261,7 @@ impl Server {
                 .into());
             }
         }
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = provider();
         // The admin CA is the only trust root: no device certificate, no anonymous client.
         let mut roots = RootCertStore::empty();
         roots.add(load_ca_cert(&files.ca)?)?;
